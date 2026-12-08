@@ -12,6 +12,7 @@
 //   PORT (8787), TICK_MS (2000), ALLOWED_ORIGINS (comma list, default localhost)
 import { Connection, PublicKey } from "@solana/web3.js";
 import { loadKeypair } from "./chain";
+import { keypairSigner } from "../agents/signer";
 import { startApi } from "./http";
 import { pacedConnection } from "./paced";
 import { Keeper } from "./keeper";
@@ -28,7 +29,7 @@ const keeperKey = loadKeypair(env("KEEPER_KEYPAIR"));
 const sponsor = process.env.SPONSOR_KEYPAIR ? loadKeypair(process.env.SPONSOR_KEYPAIR) : undefined;
 // Every price post is a transaction the keeper pays for: post when the price moved MIN_MOVE_BPS, or
 // at least every HEARTBEAT_SECS (the program refuses prices older than 30 s).
-const keeper = new Keeper(conn, keeperKey, undefined, {
+const keeper = new Keeper(conn, keypairSigner(keeperKey), undefined, {
   heartbeatSecs: Number(env("HEARTBEAT_SECS", "8")),
   minMoveBps: Number(env("MIN_MOVE_BPS", "10")),
 });

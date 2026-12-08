@@ -72,3 +72,18 @@ test("gas: reserve and per-owner counts", async () => {
   assert.equal(st.paused, false);
   assert.ok(st.spentDaySol > 0);
 });
+
+test("gas: refusals are worded for what the user was doing", async () => {
+  const { failure } = await import("./gas");
+  const generic = new Error("Transaction simulation failed");
+  assert.match(failure("grant", generic, []), /^The approval didn't go through/);
+  assert.match(failure("revoke", generic, []), /^Turning off the agent didn't go through/);
+  assert.match(failure("faucet", generic, []), /^Getting test USDC didn't go through/);
+  assert.match(failure("open", generic, []), /^The trade didn't go through/);
+  assert.match(failure("revoke", generic, ["AnchorError: AccountNotInitialized"]), /already off/);
+  assert.match(failure("close", generic, ["AnchorError: AccountNotInitialized"]), /owner turned it off/);
+  assert.match(failure("grant", new Error("Blockhash not found"), []), /took too long/);
+  const f = setup({});
+  await f.gas.send("faucet", "W", await f.tx(), 1);
+  await assert.rejects(f.gas.send("faucet", "W", await f.tx(), 1), /already got test USDC today/);
+});

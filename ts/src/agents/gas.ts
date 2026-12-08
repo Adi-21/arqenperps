@@ -18,7 +18,7 @@ import { plainError } from "../sdk";
 import type { TxSigner } from "./signer";
 import { UserError, type Store } from "./store";
 
-export type GasKind = "grant" | "open" | "close" | "revoke";
+export type GasKind = "grant" | "open" | "close" | "revoke" | "faucet";
 
 export interface GasLimits {
   maxSolPerHour: number;
@@ -26,6 +26,7 @@ export interface GasLimits {
   reserveSol: number;
   grantsPerOwnerPerDay: number;
   opensPerOwnerPerDay: number;
+  faucetsPerOwnerPerDay: number;
   paused: boolean;
 }
 
@@ -35,6 +36,7 @@ export const gasLimitsFromEnv = (env: NodeJS.ProcessEnv = process.env): GasLimit
   reserveSol: Number(env.GAS_RESERVE_SOL ?? 0.05),
   grantsPerOwnerPerDay: Number(env.GAS_GRANTS_PER_OWNER_PER_DAY ?? 5),
   opensPerOwnerPerDay: Number(env.GAS_OPENS_PER_OWNER_PER_DAY ?? 300),
+  faucetsPerOwnerPerDay: Number(env.GAS_FAUCETS_PER_OWNER_PER_DAY ?? 1),
   paused: env.GAS_PAUSED === "1",
 });
 
@@ -66,6 +68,22 @@ export function rpcGasChain(conn: Connection): GasChain {
     },
     submit: (tx, lvbh) => submitRaw(conn, tx.serialize(), tx.recentBlockhash!, lvbh),
   };
+}
+
+/** A plain sentence for a refused or failed transaction, worded for what the user was doing. */
+export function failure(kind: GasKind, err: unknown, logs: string[]): string {
+  const notInit = logs.some((l) => /AccountNotInitialized/.test(l));
+  if (kind === "open" || kind === "close") {
+    if (notInit) return "This agent no longer has permission: the owner turned it off. Approve live trading again to continue.";
+    return plainError(err, logs);
+  }
+  const what = { grant: "The approval", revoke: "Turning off the agent", faucet: "Getting test USDC" }[kind];
+  if (kind === "revoke" && notInit) return "Your agent is already off.";
+  if (kind === "grant" && notInit) return "Your wallet has no USDC account yet. Add USDC, then approve again.";
+  const p = plainError(err, logs);
+  if (/blockhash|expired/i.test(`${err instanceof Error ? err.message : ""}\n${logs.join("\n")}`)) return `${what} took too long and didn't land. Nothing was charged; try again.`;
+  if (p.startsWith("The trade didn't go through")) return `${what} didn't go through. Nothing was charged; try again.`;
+  return p;
 }
 
 export class GasSponsor {
@@ -106,6 +124,7 @@ export class GasSponsor {
     if (kind === "revoke") return;
     if (this.limits.paused) throw new UserError(BUSY);
     if (kind === "close") return;
+    // faucet: devnet test money, same spend limits as everything else
     if (this.spentSol(HOUR) >= this.limits.maxSolPerHour || this.spentSol(DAY) >= this.limits.maxSolPerDay) {
       this.alert(`spend limit reached: ${this.spentSol(HOUR).toFixed(4)} SOL/h, ${this.spentSol(DAY).toFixed(4)} SOL/day`);
       throw new UserError(BUSY);
@@ -113,6 +132,7 @@ export class GasSponsor {
     const mine = this.entries(DAY).filter((e) => e.wallet === wallet && e.kind === kind).length;
     if (kind === "grant" && mine >= this.limits.grantsPerOwnerPerDay) throw new UserError("Too many approvals today. Try again tomorrow.");
     if (kind === "open" && mine >= this.limits.opensPerOwnerPerDay) throw new UserError("Your agents reached today's trade count. They continue tomorrow.");
+    if (kind === "faucet" && mine >= this.limits.faucetsPerOwnerPerDay) throw new UserError("You already got test USDC today. Try again tomorrow.");
   }
 
   /** Simulate, check the limits with the simulated cost, send, record. `tx` must already carry every signature. */
@@ -121,10 +141,7 @@ export class GasSponsor {
     this.admit(kind, wallet);
     const fee = tx.signatures.length * 5_000;
     const [before, sim] = await Promise.all([this.chain.balance(this.address), this.chain.simulate(tx, this.address)]);
-    if (sim.err) {
-      if (sim.logs.some((l) => /AccountNotInitialized/.test(l))) throw new UserError("This agent no longer has permission: the owner turned it off. Approve live trading again to continue.");
-      throw new UserError(plainError(new Error(JSON.stringify(sim.err)), sim.logs));
-    }
+    if (sim.err) throw new UserError(failure(kind, new Error(JSON.stringify(sim.err)), sim.logs));
     // fees + rent the sponsor pays (upper bound: the simulated balance may or may not already include the fee)
     const cost = Math.max(0, sim.sponsorAfter === null ? 0 : before - sim.sponsorAfter) + fee;
     if (kind !== "close" && kind !== "revoke") {
@@ -139,9 +156,7 @@ export class GasSponsor {
     try {
       sig = await this.chain.submit(tx, lastValidBlockHeight);
     } catch (e) {
-      const logs = e instanceof SendError ? e.logs : [];
-      if (logs.some((l) => /AccountNotInitialized/.test(l))) throw new UserError("This agent no longer has permission: the owner turned it off. Approve live trading again to continue.");
-      throw new UserError(plainError(e, logs));
+      throw new UserError(failure(kind, e, e instanceof SendError ? e.logs : []));
     }
     this.record(kind, wallet, cost, sig);
     return sig;

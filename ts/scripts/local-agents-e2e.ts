@@ -65,7 +65,7 @@ async function main() {
   const USDC = mintKp.publicKey;
   await send(conn, [ix.initializeConfig(admin.publicKey, USDC, keeperKey.publicKey, 2_000)], [admin]);
   await send(conn, [ix.initFeed(keeperKey.publicKey, keeperKey.publicKey, SOL_MINT, "SOL", false)], [keeperKey]);
-  const keeper = new Keeper(conn, keeperKey, fake, { heartbeatSecs: 2 });
+  const keeper = new Keeper(conn, keypairSigner(keeperKey), fake, { heartbeatSecs: 2 });
   await keeper.tick();
   let stopKeeper = false;
   void keeper.run(1_000, () => stopKeeper);
@@ -75,10 +75,9 @@ async function main() {
   await send(conn, arqenMarketIxs(sponsor.publicKey, USDC, planned).ixs, [sponsor]);
   log("SOL market", keys.market.toBase58(), "pool $50,000");
 
-  // the owner: ZERO SOL, 1,000 test USDC
+  // the owner: ZERO SOL, no USDC yet (gets 1,000 test USDC from the page's faucet below)
   const owner = Keypair.generate();
   const ownerAta = ata(owner.publicKey, USDC);
-  await send(conn, [createAtaIdempotent(sponsor.publicKey, owner.publicKey, USDC), mintTo(USDC, ownerAta, sponsor.publicKey, 1_000n * USD)], [sponsor]);
   const bal = async () => tokenBalance((await conn.getAccountInfo(ownerAta))!.data);
   assert.equal(await conn.getBalance(owner.publicKey), 0);
 
@@ -88,7 +87,7 @@ async function main() {
   const agentKeys = new LocalAgentKeys(store, randomBytes(32));
   const markets = new Markets(conn, USDC, ["SOL"]);
   const gas = new GasSponsor(keypairSigner(sponsor), rpcGasChain(conn), store, { ...gasLimitsFromEnv({}), opensPerOwnerPerDay: 2 });
-  const live = new LiveAgent(conn, gas, USDC, markets);
+  const live = new LiveAgent(conn, gas, USDC, markets, USDC); // the sponsor is the test mint's authority → faucet on
   const engine = new Engine({ store, brain: BRAIN as Brain, markets: () => markets.snapshot(), live, agentSigner: (w) => agentKeys.signer(w), toPubkey: (s) => new PublicKey(s), tickMs: 1000, log: () => {} });
   const core: AgentCore = { ...CORE, markets: async () => [...(await markets.snapshot()).values()].map(Markets.describe), wallet: (o, a) => live.walletView(o, a) };
   const server = startServer({ store, core, engine, agentOf: (w) => agentKeys.address(w) }, auth, store, { port: 0, allowedOrigins: [], publicUrl: "http://localhost", live, keys: agentKeys });
@@ -119,7 +118,17 @@ async function main() {
   const id = (created.structuredContent as { id: string }).id;
   log("request_live_trading →", text(await claude.callTool({ name: "request_live_trading", arguments: { strategy_id: id, per_trade_usd: 20, per_day_usd: 60, budget_usd: 200, days: 7 } })));
 
-  // 4. the owner approves: signs the sponsor-paid grant tx; we relay it (like a sign-only wallet)
+  // 4. no USDC yet → a plain refusal before the wallet is even asked; then the devnet faucet (sponsor pays)
+  const noUsdc = await api(`/v1/requests/${id}/approve-tx`, token, {}).then(() => "built", (e: Error) => e.message);
+  assert.match(noUsdc, /no test USDC yet/);
+  const fa = (await api("/v1/faucet", token, {})) as { amountUsd: number };
+  assert.equal(fa.amountUsd, 1_000);
+  assert.equal(await bal(), 1_000n * USD);
+  const again = await api("/v1/faucet", token, {}).then(() => "twice", (e: Error) => e.message);
+  assert.match(again, /already got test USDC today/);
+  log("no USDC → refused in plain words; faucet → 1,000 test USDC (once a day), owner still has 0 SOL");
+
+  // 5. the owner approves: signs the sponsor-paid grant tx; we relay it (like a sign-only wallet)
   const { transaction } = (await api(`/v1/requests/${id}/approve-tx`, token, {})) as { transaction: string };
   const tx = Transaction.from(Buffer.from(transaction, "base64"));
   tx.partialSign(owner);
@@ -167,9 +176,13 @@ async function main() {
   assert.match(overTrade, /per-trade/i);
   assert.match(overLev, /leverage/i);
 
-  // 8. revoke: the owner signs (sponsor pays the fee); the agent can't trade any more
-  const grantAfter = (await fetchAgentGrant(conn, owner.publicKey, agentPk))!;
-  await send(conn, ix.revokeAgent(owner.publicKey, agentPk, USDC, grantAfter.rentPayer), [sponsor, owner]);
+  // 8. turn off from the page: the owner signs the sponsor-paid revoke; the agent can't trade any more
+  const { transaction: rtx } = (await api("/v1/revoke-tx", token)) as { transaction: string };
+  const rt = Transaction.from(Buffer.from(rtx, "base64"));
+  rt.partialSign(owner);
+  await api("/v1/revoke", token, { transaction: rt.serialize().toString("base64") });
+  assert.equal(await fetchAgentGrant(conn, owner.publicKey, agentPk), null, "permission closed on chain");
+  assert.equal(await conn.getBalance(owner.publicKey), 0, "owner still has no SOL");
   const afterRevoke = await tryOpen(5n * USD, 20_000);
   log("after revoke →", afterRevoke);
   assert.match(afterRevoke, /revoked/);

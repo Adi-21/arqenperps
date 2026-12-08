@@ -7,13 +7,18 @@ import { Transaction, type Connection, PublicKey, type TransactionInstruction } 
 import { withBudget } from "../keeper/chain";
 import type { GasKind, GasSponsor } from "./gas";
 import { signWith, type TxSigner } from "./signer";
-import { ata, fetchAgentGrant, fetchOne, ix, pda, type MarketKeys, type Position } from "../sdk";
+import { ata, fetchAgentGrant, fetchOne, ix, pda, PROGRAM_ID, type MarketKeys, type Position } from "../sdk";
+import { createAtaIdempotent, mintTo } from "../keeper/spl";
 import type { LiveExec, MarketState, Side } from "./engine";
 import type { LiveChain } from "./server";
 import { UserError } from "./store";
 
 const USDC = 1_000_000;
 const DAY = 86_400;
+const FAUCET_USD = 1_000;
+const disc = (i: { data: Buffer }) => i.data.subarray(0, 8).toString("hex");
+const D = PublicKey.default;
+const REVOKE = disc(ix.revokeAgent(D, D, D, D).at(-1)!);
 
 export class LiveAgent implements LiveExec, LiveChain {
   private readonly sponsor: TxSigner;
@@ -23,8 +28,41 @@ export class LiveAgent implements LiveExec, LiveChain {
     private readonly gas: GasSponsor,
     private readonly collateralMint: PublicKey,
     private readonly markets?: { snapshot(): Promise<Map<string, MarketState>> },
+    /** Devnet only: test USDC mint whose mint authority is the sponsor. */
+    private readonly faucetMint?: PublicKey,
   ) {
     this.sponsor = gas.signer;
+  }
+
+  get faucetEnabled() {
+    return !!this.faucetMint;
+  }
+
+  /** Devnet: 1,000 test USDC to the owner's wallet (creates the token account); once per owner per day. */
+  async faucet(owner: string): Promise<{ signature: string; amountUsd: number }> {
+    if (!this.faucetMint) throw new UserError("Test USDC is only on devnet.");
+    const ownerPk = new PublicKey(owner);
+    const dest = ata(ownerPk, this.faucetMint);
+    const ixs = [createAtaIdempotent(this.sponsor.publicKey, ownerPk, this.faucetMint), mintTo(this.faucetMint, dest, this.sponsor.publicKey, BigInt(FAUCET_USD * USDC))];
+    const { tx, lastValidBlockHeight } = await this.build(ixs, 40_000);
+    await signWith(tx, [this.sponsor]);
+    return { signature: await this.gas.send("faucet", owner, tx, lastValidBlockHeight), amountUsd: FAUCET_USD };
+  }
+
+  /** The transaction the owner signs to turn the agent off: clears the USDC allowance and closes the permission. */
+  async buildRevokeTx(owner: string, agent: string): Promise<string> {
+    const ownerPk = new PublicKey(owner);
+    const g = await fetchAgentGrant(this.conn, ownerPk, new PublicKey(agent)).catch(() => null);
+    if (!g) throw new UserError("Your agent is already off: it has no permission on chain.");
+    const { tx } = await this.build(ix.revokeAgent(ownerPk, new PublicKey(agent), this.collateralMint, g.rentPayer), 40_000);
+    await signWith(tx, [this.sponsor]);
+    return tx.serialize({ requireAllSignatures: false }).toString("base64");
+  }
+
+  private async build(ixs: TransactionInstruction[], cuLimit: number) {
+    const all = await withBudget(this.conn, ixs, { cuLimit, feeAccounts: [] });
+    const { blockhash, lastValidBlockHeight } = await this.conn.getLatestBlockhash("confirmed");
+    return { tx: new Transaction({ feePayer: this.sponsor.publicKey, blockhash, lastValidBlockHeight }).add(...all), lastValidBlockHeight };
   }
 
   private keys(m: MarketState): MarketKeys {
@@ -34,6 +72,9 @@ export class LiveAgent implements LiveExec, LiveChain {
   async buildGrantTx(owner: string, agent: string, caps: { perTradeUsd: number; perDayUsd: number; maxLeverage: number; budgetUsd: number; days: number }, market: string): Promise<string> {
     const ownerPk = new PublicKey(owner);
     const agentPk = new PublicKey(agent);
+    if (!(await this.conn.getAccountInfo(ata(ownerPk, this.collateralMint), "confirmed"))) {
+      throw new UserError(this.faucetMint ? "Your wallet has no test USDC yet. Tap Get test USDC, then approve." : "Your wallet has no USDC yet. Add USDC, then approve.");
+    }
     // keep markets the agent already trades and add this one (≤ 4; otherwise any market)
     const existing = await fetchAgentGrant(this.conn, ownerPk, agentPk).catch(() => null);
     const markets = new Set((existing?.markets ?? []).filter((k) => !k.equals(PublicKey.default)).map((k) => k.toBase58()));
@@ -56,7 +97,7 @@ export class LiveAgent implements LiveExec, LiveChain {
     return tx.serialize({ requireAllSignatures: false }).toString("base64");
   }
 
-  /** Sends a grant transaction the owner signed (for wallets that sign but don't send). Only our own grant
+  /** Sends an approval or turn-off transaction the owner signed (for wallets that sign but don't send). Only our own
    *  transactions are relayed: the sponsor must be the fee payer with a valid signature over the exact bytes. */
   async submitSigned(owner: string, b64: string): Promise<string> {
     const tx = Transaction.from(Buffer.from(b64, "base64"));
@@ -64,7 +105,8 @@ export class LiveAgent implements LiveExec, LiveChain {
     if (!tx.signatures.some((s) => s.publicKey.equals(new PublicKey(owner)) && s.signature)) throw new UserError("Your wallet didn't sign it.");
     // a deserialized tx has no expiry height: the latest one is an upper bound for this tx's blockhash
     const { lastValidBlockHeight } = await this.conn.getLatestBlockhash("confirmed");
-    return this.gas.send("grant", owner, tx, lastValidBlockHeight);
+    const kind = tx.instructions.some((i) => i.programId.equals(PROGRAM_ID) && disc(i) === REVOKE) ? "revoke" : "grant";
+    return this.gas.send(kind, owner, tx, lastValidBlockHeight);
   }
 
   async readGrant(owner: string, agent: string) {

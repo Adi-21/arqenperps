@@ -9,6 +9,7 @@
 //   POST /v1/requests/:strategyId/approve-tx   → unsigned tx (token allowance + on-chain agent grant) for the owner
 //   POST /v1/requests/:strategyId/confirm      {signature} → checks the grant on chain, then the strategy goes live
 //   POST /v1/requests/:strategyId/reject
+//   POST /v1/faucet (devnet test USDC), GET /v1/revoke-tx + POST /v1/revoke (turn the agent off on chain)
 //   GET  /v1/activity, GET /health
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -23,8 +24,13 @@ export interface LiveChain {
   buildGrantTx(owner: string, agent: string, caps: { perTradeUsd: number; perDayUsd: number; maxLeverage: number; budgetUsd: number; days: number }, market: string): Promise<string>;
   /** The grant on chain, or null. */
   readGrant(owner: string, agent: string): Promise<{ perTradeUsd: number; perDayUsd: number; maxLeverage: number; expiresAt: number; paused: boolean } | null>;
-  /** Relays an approval tx the owner signed (only our own sponsor-signed grant transactions). */
+  /** Relays an approval or turn-off tx the owner signed (only our own sponsor-signed transactions). */
   submitSigned?(owner: string, b64: string): Promise<string>;
+  /** Unsigned tx (base64) the owner signs to turn the agent off (clears the allowance, closes the permission). */
+  buildRevokeTx?(owner: string, agent: string): Promise<string>;
+  /** Devnet only: test USDC to the owner's wallet. */
+  readonly faucetEnabled?: boolean;
+  faucet?(owner: string): Promise<{ signature: string; amountUsd: number }>;
 }
 
 export interface ServerOpts {
@@ -154,9 +160,28 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         auth.ensureOwner(wallet);
         const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "get_overview")!, {});
         return send(res, 200, {
-          wallet, agent: o.keys.address(wallet), overview: out.data ?? null,
+          wallet, agent: o.keys.address(wallet), faucet: !!o.live.faucetEnabled, overview: out.data ?? null,
           requests: store.strategiesOf(wallet).filter((s) => s.liveRequest).map((s) => ({ strategyId: s.id, name: s.name, rules: ctx.core.describe(s.spec), current: s.liveRequest!.specHash === s.specHash, ...s.liveRequest })),
         }, cors);
+      }
+      if (url.pathname === "/v1/faucet" && req.method === "POST") {
+        if (!o.live.faucet || !o.live.faucetEnabled) return send(res, 404, { error: "Test USDC is only on devnet." }, cors);
+        auth.ensureOwner(wallet);
+        const r = await o.live.faucet(wallet);
+        store.log(wallet, "Arqen app", `got ${r.amountUsd} test USDC`);
+        return send(res, 200, r, cors);
+      }
+      if (url.pathname === "/v1/revoke-tx" && req.method === "GET") {
+        const agent = o.keys.address(wallet);
+        if (!agent || !o.live.buildRevokeTx) return send(res, 400, { error: "You have no agent to turn off." }, cors);
+        return send(res, 200, { transaction: await o.live.buildRevokeTx(wallet, agent) }, cors);
+      }
+      if (url.pathname === "/v1/revoke" && req.method === "POST" && o.live.submitSigned) {
+        const b = (await readJson(req, 64_000)) as { transaction?: string };
+        const sig = await o.live.submitSigned(wallet, String(b.transaction ?? ""));
+        for (const s of store.strategiesOf(wallet)) if (s.mode === "live" && s.status === "running") ctx.engine.pause(s, "the owner turned the agent off");
+        store.log(wallet, "Arqen app", "turned the agent off on chain");
+        return send(res, 200, { ok: true, signature: sig }, cors);
       }
       if (parts[1] === "connections") {
         if (req.method === "GET") return send(res, 200, { connections: store.d.connections.filter((c) => c.wallet === wallet && !c.revokedAt).map(({ keyHash: _k, ...c }) => c) }, cors);

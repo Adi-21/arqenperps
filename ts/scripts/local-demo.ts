@@ -5,6 +5,7 @@
 //   KEYS=<dir with admin.json keeper.json sponsor.json> RPC_URL=http://127.0.0.1:8899 npx tsx scripts/local-demo.ts
 //
 // Expects config to exist (run scripts/local-e2e.ts once after a fresh validator).
+import { keypairSigner } from "../src/agents/signer";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, Transaction } from "@solana/web3.js";
 import { existsSync, writeFileSync } from "node:fs";
 import { loadKeypair, send } from "../src/keeper/chain";
@@ -93,7 +94,7 @@ async function main() {
     const f = await fetchOne<PriceFeed>(conn, "PriceFeed", pda.feed(new PublicKey(t.mint)));
     if (f && f.price > 0n) mid.set(t.mint, Number(f.price) / 1e12);
   }
-  const keeper = new Keeper(conn, keeperKey, fake, { heartbeatSecs: 4 });
+  const keeper = new Keeper(conn, keypairSigner(keeperKey), fake, { heartbeatSecs: 4 });
   await keeper.tick();
   startApi(conn, keeper, { port: PORT, sponsor, faucetMint: USDC, allowedOrigins: ["http://localhost:4311", "http://127.0.0.1:4311"] });
   void keeper.run(2_000, () => false);

@@ -3,6 +3,7 @@ import { PublicKey, type Connection } from "@solana/web3.js";
 import { Auth } from "./auth";
 import { makeBrain, makeCore } from "./core";
 import { Engine } from "./engine";
+import { Keeper } from "../keeper/keeper";
 import { gasLimitsFromEnv, GasSponsor, rpcGasChain, type GasLimits } from "./gas";
 import type { AgentKeys } from "./keys";
 import { LiveAgent } from "./live";
@@ -29,13 +30,18 @@ export interface BootOptions {
   domain: string;
   allowedOrigins: string[];
   symbols?: string[];
+  /** Devnet only: test USDC mint whose mint authority is the sponsor (enables the page's Get test USDC). */
+  faucetMint?: PublicKey;
+  /** Runs the price keeper in this process (posts prices, tightens limits, liquidates) with its own key. */
+  keeper?: { signer: TxSigner; tickMs?: number; heartbeatSecs?: number; minMoveBps?: number };
 }
 
 export function boot(o: BootOptions) {
   const auth = new Auth(o.store, o.sessionSecret, o.domain);
   const markets = new Markets(o.conn, o.collateralMint, o.symbols ?? ["BTC", "ETH", "SOL", "BONK", "WIF", "JUP", "PENGU", "FARTCOIN"]);
   const gas = new GasSponsor(o.sponsor, rpcGasChain(o.conn), o.store, o.gasLimits ?? gasLimitsFromEnv());
-  const live = new LiveAgent(o.conn, gas, o.collateralMint, markets);
+  const live = new LiveAgent(o.conn, gas, o.collateralMint, markets, o.faucetMint);
+  const keeper = o.keeper ? new Keeper(o.conn, o.keeper.signer, undefined, { heartbeatSecs: o.keeper.heartbeatSecs ?? 8, minMoveBps: o.keeper.minMoveBps ?? 10 }) : null;
   const engine = new Engine({
     store: o.store,
     brain: makeBrain(),
@@ -52,10 +58,15 @@ export function boot(o: BootOptions) {
     live,
     keys: o.keys,
     web: serveWeb,
-    gasStatus: () => gas.status(),
+    gasStatus: async () => ({ ...(await gas.status()), keeper: keeper && { address: keeper.keeper.publicKey.toBase58(), lastTickAt: keeper.stats.lastTickAt, pushes: keeper.stats.pushes, errors: keeper.stats.errors } }),
   });
   engine.run();
   let stopping = false;
+  if (keeper) {
+    // a keeper must outlive transient RPC failures: log and keep going
+    process.on("unhandledRejection", (e) => console.error(JSON.stringify({ e: "unhandled_rejection", err: String((e as Error)?.message ?? e).slice(0, 300) })));
+    void keeper.run(o.keeper!.tickMs ?? 3000, () => stopping);
+  }
   const shutdown = () => {
     if (stopping) return;
     stopping = true;

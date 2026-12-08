@@ -1,10 +1,11 @@
 // The keeper: posts consensus prices, liquidates positions that BOTH prices say are under
 // maintenance, and tightens per-market limits when spot liquidity thins. It holds one key that can
 // only (a) post prices and (b) tighten limits; it can never move pool or trader money.
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import { fetchFeeds, fetchMarkets, fetchOne, fetchPositions, ix, keysOf, decode, pda, ata, type Config, type Market, type PriceFeed } from "../sdk";
 import { liquidationPnl, positionPnl } from "../math";
-import { send, SendError } from "./chain";
+import { SendError } from "./chain";
+import { sendSigned as send, type TxSigner } from "../agents/signer";
 import { createAtaIdempotent } from "./spl";
 import { jupiterPrices, priceOf, type Consensus } from "./sources";
 
@@ -53,7 +54,7 @@ export class Keeper {
 
   constructor(
     readonly conn: Connection,
-    readonly keeper: Keypair,
+    readonly keeper: TxSigner,
     readonly prices: PriceSource = livePrices,
     opts: KeeperOptions = {},
   ) {

@@ -3,6 +3,7 @@
 //   test USDC from the faucet, opens and closes; another trader is liquidated by the keeper only
 //   after the drop holds (the wick alone doesn't do it); the LP withdraws; activity decodes.
 // Run: KEYS=<dir with admin/keeper/sponsor.json> RPC_URL=http://127.0.0.1:8899 tsx scripts/local-e2e.ts
+import { keypairSigner } from "../src/agents/signer";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import assert from "node:assert/strict";
 import { ata, fetchOne, ix, pda, type Market, type MarketParams, type PriceFeed } from "../src/sdk";
@@ -69,7 +70,7 @@ async function main() {
   // Setup by the deployer (upgrade authority) and the keeper.
   await send(conn, [ix.initializeConfig(admin.publicKey, USDC, keeperKey.publicKey, 2_000)], [admin]);
   await send(conn, [ix.initFeed(keeperKey.publicKey, keeperKey.publicKey, BONK, "BONK", false)], [keeperKey]);
-  const keeper = new Keeper(conn, keeperKey, fake, { heartbeatSecs: 4 });
+  const keeper = new Keeper(conn, keypairSigner(keeperKey), fake, { heartbeatSecs: 4 });
   await keeper.tick();
   const feed = await fetchOne<PriceFeed>(conn, "PriceFeed", pda.feed(BONK));
   assert.equal(feed!.price, px);
