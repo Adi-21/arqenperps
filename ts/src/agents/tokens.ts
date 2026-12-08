@@ -1,8 +1,10 @@
 // Any Solana token, on any DEX or launchpad: search, the pools it trades in, and a scanner of new, trending and
 // moving tokens. Data: CoinGecko's on-chain market data (GeckoTerminal), which indexes the Solana venues (Raydium,
 // Orca, Meteora, Pump.fun, PumpSwap, Raydium LaunchLab, Meteora DBC, …). Calls share the candles' paced queue
-// (~28 a minute) and are cached: search 60 s, scanner 30 s. Requests carry only token or pool addresses.
-import { getJson, MARKET_DATA_API } from "./candles";
+// (~28 a minute). Search is cached 60 s. The scanner keeps one list per kind (new, trending, movers) refreshed in
+// the background every minute and answers from it at once; venue filtering is local. Requests carry only token or
+// pool addresses.
+import { getJson, marketDataBusy, MARKET_DATA_API } from "./candles";
 import { isArqenMarket, MARKETS } from "./spec";
 import { TOKENS } from "../arqen-markets";
 import { knownToken, rememberToken, type DexKind, type KnownToken, type TokenPool } from "./token-registry";
@@ -16,10 +18,14 @@ const STABLE_OR_SOL = new Set([USDC_MINT, USDT_MINT, SOL_MINT]);
 /** Venue ids → names. Anything that launches tokens on a bonding curve counts as a launchpad. */
 const VENUES: Record<string, { name: string; kind: DexKind }> = {
   "pump-fun": { name: "Pump.fun", kind: "launchpad" },
-  pumpswap: { name: "PumpSwap", kind: "dex" },
+  // where Pump.fun tokens trade after their bonding curve fills: still launchpad tokens
+  pumpswap: { name: "PumpSwap (Pump.fun)", kind: "launchpad" },
   "raydium-launchlab": { name: "Raydium LaunchLab", kind: "launchpad" },
   "meteora-dbc": { name: "Meteora DBC", kind: "launchpad" },
   moonshot: { name: "Moonshot", kind: "launchpad" },
+  "boop-fun": { name: "Boop.fun", kind: "launchpad" },
+  believe: { name: "Believe", kind: "launchpad" },
+  "bags-fun": { name: "Bags", kind: "launchpad" },
   raydium: { name: "Raydium", kind: "dex" },
   "raydium-clmm": { name: "Raydium CLMM", kind: "dex" },
   "raydium-cp": { name: "Raydium CPMM", kind: "dex" },
@@ -162,8 +168,15 @@ export function tokensFromPools(list: ApiPoolList, sideOf?: string): TokenView[]
 // ---------- cached calls ----------
 type Fetch = (url: string) => Promise<unknown>;
 let fetchJson: Fetch = (url) => getJson(url);
-/** Tests swap the network for fixtures. */
-export const setFetchForTests = (f: Fetch) => { fetchJson = f; cache.clear(); };
+let testMode = false;
+/** Tests swap the network for fixtures (and never start the background scanner refresh). */
+export const setFetchForTests = (f: Fetch) => {
+  fetchJson = f;
+  testMode = true;
+  cache.clear();
+  slots.clear();
+  stopScannerWarmup();
+};
 
 const cache = new Map<string, { at: number; v: Promise<unknown> }>();
 function cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
@@ -212,21 +225,120 @@ export function rankMovers(tokens: TokenView[]): TokenView[] {
   return tokens.filter((t) => t.liquidityUsd >= 50_000 && t.change24hPct !== null).sort((a, b) => Math.abs(b.change24hPct!) - Math.abs(a.change24hPct!));
 }
 
-/** New, trending or moving tokens on Solana DEXes and launchpads: one row per token with its pool. */
-export function scanner(list: ScanList, venue: ScanVenue = "all", now = Date.now()): Promise<TokenView[]> {
-  if (!["new", "trending", "movers"].includes(list)) return Promise.reject(new UserError("List must be new, trending or movers."));
-  if (!["all", "launchpads", "dexes"].includes(venue)) return Promise.reject(new UserError("Venue must be all, launchpads or dexes."));
-  return cached(`scan:${list}`, 30_000, async () => {
-    const path = list === "new" ? "/networks/solana/new_pools" : list === "trending" ? "/networks/solana/trending_pools" : "/networks/solana/pools";
-    const tokens = tokensFromPools(await get(`${path}?${INCLUDE}&page=1`));
-    return list === "movers" ? rankMovers(tokens) : tokens;
-  }).then((tokens) =>
-    tokens
-      .map((t) => ({ ...t, pools: t.pools.slice(0, 1), ageMinutes: t.pools[0]?.createdAt ? Math.max(0, Math.round((now - Date.parse(t.pools[0].createdAt)) / 60_000)) : null }))
-      .filter((t) => t.liquidityUsd >= 100) // dust pools: nothing to trade or test
-      .filter((t) => venue === "all" || (venue === "launchpads" ? t.pools[0]?.dexKind === "launchpad" : t.pools[0]?.dexKind === "dex"))
-      .slice(0, 30),
-  );
+const SCAN_LISTS: readonly ScanList[] = ["trending", "new", "movers"];
+const SCAN_FRESH_MS = 60_000; // older than this → refreshed in the background (the answer still comes from cache)
+const SCAN_COLD_WAIT_MS = 6_000; // a request with no list yet waits at most this long
+const SCAN_MAX_AGE_MS = 5 * 60_000; // the background refresh yields to backtests only while the list is younger
+const LAUNCHPAD_MIN = 5;
+
+interface ScanSlot { tokens: TokenView[] | null; at: number; loading: Promise<void> | null }
+const slots = new Map<ScanList, ScanSlot>();
+const slotOf = (list: ScanList) => {
+  let s = slots.get(list);
+  if (!s) slots.set(list, (s = { tokens: null, at: 0, loading: null }));
+  return s;
+};
+
+/** One upstream call per list; a refresh already running is shared. A failed refresh keeps the old list. */
+function refreshList(list: ScanList): Promise<void> {
+  const s = slotOf(list);
+  if (s.loading) return s.loading;
+  const path = list === "new" ? "/networks/solana/new_pools" : list === "trending" ? "/networks/solana/trending_pools" : "/networks/solana/pools";
+  s.loading = get(`${path}?${INCLUDE}&page=1`)
+    .then((body) => {
+      const tokens = tokensFromPools(body);
+      s.tokens = list === "movers" ? rankMovers(tokens) : tokens;
+      s.at = Date.now();
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      s.loading = null;
+    });
+  return s.loading;
+}
+
+const isStale = (list: ScanList, now = Date.now()) => {
+  const s = slotOf(list);
+  return !s.tokens || now - s.at > SCAN_FRESH_MS;
+};
+
+function shape(tokens: readonly TokenView[], venue: ScanVenue, now: number): TokenView[] {
+  return tokens
+    .map((t) => ({ ...t, pools: t.pools.slice(0, 1), ageMinutes: t.pools[0]?.createdAt ? Math.max(0, Math.round((now - Date.parse(t.pools[0].createdAt)) / 60_000)) : null }))
+    .filter((t) => t.liquidityUsd >= 100) // dust pools: nothing to trade or test
+    .filter((t) => venue === "all" || (venue === "launchpads" ? t.pools[0]?.dexKind === "launchpad" : t.pools[0]?.dexKind === "dex"));
+}
+
+/** The rows for one list and venue from what is cached; a short launchpad list is topped up with new launches. */
+function view(list: ScanList, venue: ScanVenue, now: number): TokenView[] {
+  let out = shape(slotOf(list).tokens ?? [], venue, now);
+  if (venue === "launchpads" && list !== "new" && out.length < LAUNCHPAD_MIN) {
+    const seen = new Set(out.map((t) => t.mint));
+    out = [...out, ...shape(slotOf("new").tokens ?? [], "launchpads", now).filter((t) => !seen.has(t.mint))];
+  }
+  return out.slice(0, 30);
+}
+
+function checkScan(list: ScanList, venue: ScanVenue) {
+  if (!SCAN_LISTS.includes(list)) throw new UserError("List must be new, trending or movers.");
+  if (!["all", "launchpads", "dexes"].includes(venue)) throw new UserError("Venue must be all, launchpads or dexes.");
+}
+
+/**
+ * For the app: answers at once from the cached list (refreshing it in the background when it's over a minute old).
+ * With no list yet it waits at most `waitMs`, then answers `loading: true` with what it has. Never hangs.
+ */
+export async function scanTokens(list: ScanList, venue: ScanVenue = "all", opts: { waitMs?: number; now?: number } = {}): Promise<{ tokens: TokenView[]; loading: boolean }> {
+  checkScan(list, venue);
+  startScannerWarmup();
+  const topUp = venue === "launchpads" && list !== "new";
+  if (isStale(list)) void refreshList(list);
+  if (topUp && isStale("new")) void refreshList("new");
+  const cold = () => !slotOf(list).tokens || (topUp && !slotOf("new").tokens);
+  if (cold()) {
+    const waits = [refreshList(list), ...(topUp ? [refreshList("new")] : [])];
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.all(waits), new Promise<void>((r) => (timer = setTimeout(r, opts.waitMs ?? SCAN_COLD_WAIT_MS)))]);
+    clearTimeout(timer);
+  }
+  return { tokens: view(list, venue, opts.now ?? Date.now()), loading: !slotOf(list).tokens };
+}
+
+/** New, trending or moving tokens on Solana DEXes and launchpads: one row per token with its pool (waits for a cold list). */
+export async function scanner(list: ScanList, venue: ScanVenue = "all", now = Date.now()): Promise<TokenView[]> {
+  checkScan(list, venue);
+  const topUp = venue === "launchpads" && list !== "new";
+  const need = [list, ...(topUp ? (["new"] as ScanList[]) : [])].filter((l) => isStale(l));
+  const cold = need.filter((l) => !slotOf(l).tokens);
+  for (const l of need) void refreshList(l);
+  if (cold.length) await Promise.all(cold.map(refreshList));
+  if (!slotOf(list).tokens) throw new UserError("Token data is unavailable right now. Try again in a minute.");
+  return view(list, venue, now);
+}
+
+let warmTimer: NodeJS.Timeout | null = null;
+/**
+ * Keeps the three lists fresh: one call per list a minute (≈3 calls a minute of the shared ~28). It yields to
+ * backtests and practice: while other market-data calls are waiting it skips lists younger than five minutes.
+ */
+export function startScannerWarmup(everyMs = SCAN_FRESH_MS) {
+  if (warmTimer || testMode) return;
+  const tick = async () => {
+    for (const list of SCAN_LISTS) {
+      const s = slotOf(list);
+      if (s.tokens && Date.now() - s.at < everyMs - 5_000) continue;
+      if (s.tokens && marketDataBusy() > 0 && Date.now() - s.at < SCAN_MAX_AGE_MS) continue;
+      await refreshList(list);
+    }
+  };
+  void tick();
+  warmTimer = setInterval(() => void tick(), everyMs);
+  warmTimer.unref?.();
+}
+
+export function stopScannerWarmup() {
+  if (warmTimer) clearInterval(warmTimer);
+  warmTimer = null;
 }
 
 /** Makes sure a strategy's market has a price pool: Arqen markets have fixed pools; any other token is looked up. */

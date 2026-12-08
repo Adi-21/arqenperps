@@ -108,8 +108,21 @@ export function convertToUsd(tokenInSol: readonly Bar[], solUsd: readonly Bar[])
 let nextCallAt = 0;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+let inFlight = 0;
+/** Market-data calls waiting or running right now (the scanner's background refresh yields to them). */
+export const marketDataBusy = () => inFlight;
+
 /** One paced queue for every call to the market-data API (candles, token search, scanner). */
 export async function getJson(url: string, delayMs = 2_100): Promise<unknown> {
+  inFlight++;
+  try {
+    return await getJsonPaced(url, delayMs);
+  } finally {
+    inFlight--;
+  }
+}
+
+async function getJsonPaced(url: string, delayMs: number): Promise<unknown> {
   for (let attempt = 0; attempt < 6; attempt++) {
     const wait = nextCallAt - Date.now();
     if (wait > 0) await sleep(wait);

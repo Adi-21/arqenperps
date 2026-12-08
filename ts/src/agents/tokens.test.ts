@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { poolOf } from "./candles";
 import { describeSpec } from "./english";
 import { parseSpec } from "./spec";
-import { choosePricePool, ensurePricePool, rankMovers, scanner, searchToken, setFetchForTests, SOL_MINT, tokensFromPools, USDC_MINT, venueOf, type ApiPoolList } from "./tokens";
+import { choosePricePool, ensurePricePool, rankMovers, scanner, scanTokens, searchToken, setFetchForTests, SOL_MINT, tokensFromPools, USDC_MINT, venueOf, type ApiPoolList } from "./tokens";
 
 const WOOF = "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr";
 const NEW = "NeWtoKeN1111111111111111111111111111111pump";
@@ -90,4 +90,66 @@ test("catalog: every strategy is a valid spec; perps ones are on Arqen markets",
       assert.ok(t.ok, `${c.id} with a token: ${t.ok ? "" : t.errors.join("; ")}`);
     }
   }
+});
+
+test("PumpSwap and other launchpad venues count as launchpads", () => {
+  assert.deepEqual(venueOf("pumpswap"), { name: "PumpSwap (Pump.fun)", kind: "launchpad" });
+  for (const id of ["pump-fun", "raydium-launchlab", "meteora-dbc", "moonshot", "boop-fun", "believe"]) assert.equal(venueOf(id).kind, "launchpad", id);
+  for (const id of ["raydium", "raydium-clmm", "orca", "meteora", "meteora-damm-v2"]) assert.equal(venueOf(id).kind, "dex", id);
+});
+
+const DEX_ONLY: ApiPoolList = { data: FIXTURE.data!.slice(0, 2), included: FIXTURE.included };
+const PUMPSWAP_TOKEN = "PsWapToKen111111111111111111111111111111pump";
+const NEW_LAUNCHES: ApiPoolList = {
+  data: [...FIXTURE.data!.slice(2), pool("PoolPSwap11111111111111111111111111111111111", PUMPSWAP_TOKEN, SOL_MINT, "pumpswap", 60_000, 90_000)],
+  included: [...FIXTURE.included!, tok(PUMPSWAP_TOKEN, "GRAD")],
+};
+
+test("scanner: one upstream call per list, venue filtered locally; short launchpad lists topped up with new launches", async () => {
+  const urls: string[] = [];
+  setFetchForTests(async (u) => {
+    urls.push(u);
+    return u.includes("new_pools") ? NEW_LAUNCHES : DEX_ONLY;
+  });
+  const all = await scanTokens("new", "all");
+  const lp = await scanTokens("new", "launchpads");
+  const dx = await scanTokens("new", "dexes");
+  assert.equal(urls.filter((u) => u.includes("new_pools")).length, 1, "one call for the new list, whatever the venue");
+  assert.deepEqual(lp.tokens.map((t) => [t.symbol, t.pools[0]!.dex]), [["NEW", "Pump.fun"], ["GRAD", "PumpSwap (Pump.fun)"]]);
+  assert.equal(dx.tokens.length, 0);
+  assert.equal(all.tokens.length, 2);
+  // trending has only DEX pools → its launchpad view is topped up from the new launches (no duplicates)
+  const tr = await scanTokens("trending", "launchpads");
+  assert.deepEqual(tr.tokens.map((t) => t.symbol).sort(), ["GRAD", "NEW"]);
+  assert.equal(tr.loading, false);
+  assert.equal((await scanTokens("trending", "dexes")).tokens[0]!.symbol, "WOOF");
+  assert.equal(urls.filter((u) => u.includes("trending_pools")).length, 1);
+});
+
+test("scanner never hangs: a cold list answers loading after the wait, then fills in", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  setFetchForTests(async () => {
+    await gate;
+    return NEW_LAUNCHES;
+  });
+  const t0 = Date.now();
+  const first = await scanTokens("new", "launchpads", { waitMs: 50 });
+  assert.ok(Date.now() - t0 < 1_000, "answered within the wait");
+  assert.deepEqual([first.tokens.length, first.loading], [0, true]);
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  const later = await scanTokens("new", "launchpads", { waitMs: 50 });
+  assert.deepEqual([later.tokens.length, later.loading], [2, false]);
+});
+
+test("scanner: a failed refresh keeps the last list", async () => {
+  let fail = false;
+  setFetchForTests(async () => {
+    if (fail) throw new Error("busy");
+    return NEW_LAUNCHES;
+  });
+  assert.equal((await scanner("new", "all")).length, 2);
+  fail = true;
+  assert.equal((await scanTokens("new", "all")).tokens.length, 2);
 });

@@ -21,7 +21,7 @@ import type { AgentKeys } from "./keys";
 import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
 import { runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
 import { CATALOG } from "./catalog";
-import { scanner, searchToken, type ScanList, type ScanVenue } from "./tokens";
+import { scanTokens, searchToken, type ScanList, type ScanVenue } from "./tokens";
 
 export interface LiveChain {
   /** Unsigned tx (base64) the owner signs: token allowance for `budget` + the agent grant with these caps. */
@@ -158,7 +158,8 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
       if (url.pathname === "/v1/scanner" && req.method === "GET") {
         const list = (url.searchParams.get("list") ?? "trending") as ScanList;
         const venue = (url.searchParams.get("venue") ?? "all") as ScanVenue;
-        return send(res, 200, { tokens: await scanner(list, venue) }, cors);
+        const r = await scanTokens(list, venue); // from cache at once; a cold list waits ≤ 6 s, then loading: true
+        return send(res, 200, r.loading ? { tokens: r.tokens, loading: true } : { tokens: r.tokens }, cors);
       }
       if (url.pathname === "/v1/auth/challenge" && req.method === "POST") {
         const b = (await readJson(req)) as { wallet?: string };
