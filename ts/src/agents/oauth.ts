@@ -2,7 +2,7 @@
 // registration (RFC 7591), authorization code + PKCE (S256 only), refresh-token rotation, revocation (RFC 7009).
 // Public clients only (no client secrets): Claude, ChatGPT, Codex, Cursor…
 //
-// The user pastes {publicUrl}/mcp into their AI tool. The tool registers itself, then sends the user to /oauth/authorize,
+// The user pastes {mcpBaseUrl}/mcp (e.g. https://perps.arqen.trade/mcp) into their AI tool. The tool registers itself, then sends the user to /oauth/authorize,
 // which redirects to the Arqen app's consent page ({appUrl}/authorize?request=…). There the user is signed in with their
 // wallet and approves; the app posts the decision and follows `redirectTo` back to the tool with a one-time code.
 // An approved tool is a Connection (kind "oauth") named after the tool: listed and revocable with the personal keys,

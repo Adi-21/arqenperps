@@ -30,6 +30,8 @@ export interface BootOptions {
   publicUrl: string;
   /** The Arqen app (OAuth consent page + docs); default https://perps.arqen.trade. */
   appUrl?: string;
+  /** The MCP address users paste ({mcpBaseUrl}/mcp); the app forwards to this service. Default: publicUrl. */
+  mcpBaseUrl?: string;
   domain: string;
   allowedOrigins: string[];
   symbols?: string[];
@@ -62,6 +64,7 @@ export function boot(o: BootOptions) {
     port: o.port,
     publicUrl: o.publicUrl,
     appUrl: o.appUrl,
+    mcpBaseUrl: o.mcpBaseUrl,
     allowedOrigins: o.allowedOrigins,
     live,
     keys: o.keys,

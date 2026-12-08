@@ -120,6 +120,9 @@ export interface ServerOpts {
   allowedOrigins: string[];
   /** Public base URL, used to build the personal MCP link; also the OAuth issuer. */
   publicUrl: string;
+  /** Where AI tools reach MCP + OAuth (the address users paste), e.g. https://perps.arqen.trade (it forwards /mcp, /oauth/*,
+   *  /.well-known/oauth-* here). Default: publicUrl. */
+  mcpBaseUrl?: string;
   /** The Arqen app: hosts the OAuth consent page (/authorize) and the docs. Default https://perps.arqen.trade. */
   appUrl?: string;
   live: LiveChain;
@@ -218,7 +221,8 @@ const toContent = (o: ToolOut) =>
 
 export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpts) {
   const limiter = new Limiter();
-  const oauth = new OAuth(store, auth.subKey("oauth"), o.publicUrl, (o.appUrl ?? "https://perps.arqen.trade").replace(/\/$/, ""));
+  const mcpBase = (o.mcpBaseUrl || o.publicUrl).replace(/\/$/, "");
+  const oauth = new OAuth(store, auth.subKey("oauth"), mcpBase, (o.appUrl ?? "https://perps.arqen.trade").replace(/\/$/, ""));
   const sendOAuth = (res: ServerResponse, r: OAuthResult, headers: Record<string, string>) => {
     if ("location" in r) return void res.writeHead(302, { location: r.location, "cache-control": "no-store" }).end();
     if ("text" in r) return void res.writeHead(r.status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...headers }).end(r.text);
@@ -360,7 +364,7 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
           const scopes = (b.scopes ?? [...ALL_SCOPES]).filter((s) => ALL_SCOPES.includes(s));
           const { connection, key } = auth.createConnection(wallet, String(b.name ?? "AI tool"), scopes);
           store.log(wallet, "Arqen app", `connected ${connection.name}`);
-          return send(res, 200, { connection: { ...connection, keyHash: undefined }, key, link: `${o.publicUrl}/mcp/${key}` }, cors);
+          return send(res, 200, { connection: { ...connection, keyHash: undefined }, key, link: `${mcpBase}/mcp/${key}` }, cors);
         }
         if (req.method === "DELETE" && parts[2]) {
           auth.revokeConnection(wallet, parts[2]);

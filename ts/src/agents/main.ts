@@ -36,6 +36,7 @@ boot({
   sessionSecret: secret,
   port,
   publicUrl,
+  mcpBaseUrl: process.env.MCP_BASE_URL || undefined,
   appUrl: process.env.APP_URL || undefined,
   domain: env("DOMAIN", new URL(publicUrl).host),
   allowedOrigins: env("ALLOWED_ORIGINS", publicUrl).split(",").map((s) => s.trim()),
