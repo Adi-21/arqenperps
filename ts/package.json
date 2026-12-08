@@ -1,0 +1,31 @@
+{
+  "name": "@arqen/maker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Arqen Maker SDK (instruction builders, account decoders, risk math) + keeper (price feed, liquidations, risk limits)",
+  "main": "src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/*.test.ts src/agents/*.test.ts",
+    "keeper": "tsx src/keeper/main.ts",
+    "local-e2e": "tsx scripts/local-e2e.ts",
+    "backtest": "tsx scripts/backtest.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@solana/web3.js": "^1.95.0",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "packageManager": "pnpm@10.15.1",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

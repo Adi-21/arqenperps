@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#07090A" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Arqen Agents</title>
+    <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="/" aria-label="Arqen Agents home">
+        <img src="/logo.svg" alt="arqen" class="brand-logo" />
+        <span class="brand-sub">Agents</span>
+      </a>
+      <div class="top-right">
+        <span class="net" id="net"><span class="dot"></span><span id="net-label">Solana</span></span>
+        <div id="account"></div>
+      </div>
+    </header>
+
+    <main id="app" aria-live="polite">
+      <section class="loading">Loading…</section>
+    </main>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+    <div id="modal" class="modal" hidden></div>
+
+    <noscript><p class="noscript">Arqen Agents needs JavaScript to talk to your wallet.</p></noscript>
+  </body>
+</html>

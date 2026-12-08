@@ -1,0 +1,3 @@
+# Pick dependency versions that build on this repo's pinned Rust (rust-toolchain.toml).
+[resolver]
+incompatible-rust-versions = "fallback"

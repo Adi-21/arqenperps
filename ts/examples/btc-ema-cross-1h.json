@@ -1,0 +1,11 @@
+{
+  "name": "BTC 1h trend follower 2x",
+  "market": "BTC",
+  "timeframe": "1h",
+  "direction": "long",
+  "signal": { "type": "ma_cross", "fast": 9, "slow": 21, "kind": "ema" },
+  "trend_filter": { "ma": 50, "kind": "sma" },
+  "entry": { "collateral_usd": 100, "leverage": 2, "max_slippage_bps": 10 },
+  "exits": { "stop_loss_pct": 3, "take_profit_pct": 6, "trailing_stop_pct": 2, "max_hold_minutes": 2880 },
+  "risk": { "capital_usd": 1000, "daily_loss_limit_usd": 50, "cooldown_minutes": 60 }
+}

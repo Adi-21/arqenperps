@@ -1,0 +1,235 @@
+// Arqen Agents HTTP server: MCP for AI tools + a small REST API for the Arqen app.
+//   POST /mcp                  MCP (stateless streamable HTTP); auth: "Authorization: Bearer ak_…"
+//   POST /mcp/ak_…             the same, for AI tools that only take a link (the link works like a key)
+//   POST /v1/auth/challenge    {wallet} → {message}            sign it with the wallet (no transaction, no cost)
+//   POST /v1/auth/verify       {message, signature} → {token}  7-day session (Authorization: Bearer <token>)
+//   GET  /v1/me                owner, agent key, strategies, live requests, on-chain wallet
+//   GET|POST|DELETE /v1/connections[/:id]   personal MCP keys (shown once), revoke
+//   GET  /v1/strategies/:id    strategy + trades;  POST /v1/strategies/:id/{pause,resume,end}
+//   POST /v1/requests/:strategyId/approve-tx   → unsigned tx (token allowance + on-chain agent grant) for the owner
+//   POST /v1/requests/:strategyId/confirm      {signature} → checks the grant on chain, then the strategy goes live
+//   POST /v1/requests/:strategyId/reject
+//   GET  /v1/activity, GET /health
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Auth } from "./auth";
+import type { AgentKeys } from "./keys";
+import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
+import { runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
+
+export interface LiveChain {
+  /** Unsigned tx (base64) the owner signs: token allowance for `budget` + the agent grant with these caps. */
+  buildGrantTx(owner: string, agent: string, caps: { perTradeUsd: number; perDayUsd: number; maxLeverage: number; budgetUsd: number; days: number }, market: string): Promise<string>;
+  /** The grant on chain, or null. */
+  readGrant(owner: string, agent: string): Promise<{ perTradeUsd: number; perDayUsd: number; maxLeverage: number; expiresAt: number; paused: boolean } | null>;
+  /** Relays an approval tx the owner signed (only our own sponsor-signed grant transactions). */
+  submitSigned?(owner: string, b64: string): Promise<string>;
+}
+
+export interface ServerOpts {
+  port: number;
+  allowedOrigins: string[];
+  /** Public base URL, used to build the personal MCP link. */
+  publicUrl: string;
+  live: LiveChain;
+  keys: AgentKeys;
+  /** Static web page (sign in, connect AI, approvals, live view). Returns false if the path isn't one of its files. */
+  web?: (pathname: string, res: ServerResponse) => boolean;
+}
+
+export const INSTRUCTIONS = `Arqen Agents runs AI trading agents on Arqen perps (Solana). The user's own wallet holds the money; a deterministic engine trades the rules you set; limits the user signs on chain cap what the agent can ever do. Gas is paid by Arqen.
+
+How to help the user:
+1. Understand their idea. Look at list_markets and list_presets for the exact strategy format.
+2. Build a spec and call preview_strategy. Show the user the plain-English rules it returns (those lines are exactly what the engine does) and any warnings. Ask before changing their numbers.
+3. Test it with test_strategy: it replays the strategy on real Solana market history with real fees, borrow and liquidation rules.
+4. create_strategy saves it; start_paper_trading runs it with practice money on live prices.
+5. Follow it with get_overview, get_strategy, list_trades.
+6. Real money only when the user asks: request_live_trading files a request with limits. The user approves it in the Arqen app by signing those limits on chain. You cannot start live trading yourself; never say it started unless get_strategy shows mode "live".
+Amounts are US dollars (USDC). Every action you take is labelled with your name in the user's activity.`;
+
+const send = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+  res.end(JSON.stringify(body));
+};
+async function readJson(req: IncomingMessage, limit = 256_000): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let n = 0;
+  for await (const c of req) {
+    n += (c as Buffer).length;
+    if (n > limit) throw new UserError("Request too large.");
+    chunks.push(c as Buffer);
+  }
+  if (!n) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new UserError("Body must be JSON.");
+  }
+}
+
+/** Per-key sliding window: 60 calls per minute. */
+class Limiter {
+  private hits = new Map<string, number[]>();
+  ok(key: string, max = 60, windowMs = 60_000) {
+    const now = Date.now();
+    const h = (this.hits.get(key) ?? []).filter((t) => now - t < windowMs);
+    h.push(now);
+    this.hits.set(key, h);
+    return h.length <= max;
+  }
+}
+
+export function mcpServerFor(ctx: ToolCtx, who: Caller): McpServer {
+  const server = new McpServer({ name: "arqen-agents", title: "Arqen Agents", version: "0.1.0" }, { instructions: INSTRUCTIONS });
+  for (const t of TOOLS) {
+    server.registerTool(
+      t.name,
+      { title: t.title, description: t.description, inputSchema: t.input, annotations: { readOnlyHint: !!t.readOnly } },
+      async (args: unknown) => toContent(await runTool(ctx, who, t, args)),
+    );
+  }
+  return server;
+}
+const toContent = (o: ToolOut) =>
+  o.isError
+    ? { content: [{ type: "text" as const, text: o.summary }], isError: true }
+    : { content: [{ type: "text" as const, text: o.data ? `${o.summary}\n\n${JSON.stringify(o.data)}` : o.summary }], ...(o.data ? { structuredContent: o.data } : {}) };
+
+export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpts) {
+  const limiter = new Limiter();
+  const server = createServer(async (req, res) => {
+    const origin = req.headers.origin ?? "";
+    const cors: Record<string, string> = o.allowedOrigins.includes(origin)
+      ? { "access-control-allow-origin": origin, "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "GET, POST, DELETE, OPTIONS", vary: "origin" }
+      : {};
+    if (req.method === "OPTIONS") return void res.writeHead(204, cors).end();
+    const url = new URL(req.url ?? "/", "http://x");
+    const ip = (req.headers["cf-connecting-ip"] as string | undefined) ?? req.socket.remoteAddress ?? "?";
+    try {
+      if (req.method === "GET" && o.web && !url.pathname.startsWith("/v1/") && !url.pathname.startsWith("/mcp") && o.web(url.pathname, res)) return;
+      if (url.pathname === "/health") return send(res, 200, { ok: true, strategies: store.d.strategies.length, running: store.d.strategies.filter((s) => s.status === "running").length }, cors);
+
+      // ── MCP ──
+      if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+        const key = url.pathname.startsWith("/mcp/") ? url.pathname.slice(5) : (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+        const conn = auth.connectionForKey(key);
+        if (!conn) return send(res, 401, { error: "Missing or revoked Arqen Agents key. Create one in the Arqen app → Agents → Connect AI." }, cors);
+        if (!limiter.ok(`mcp:${conn.id}`)) return send(res, 429, { error: "Too many requests; slow down." }, cors);
+        if (req.method !== "POST") return send(res, 405, { error: "Use POST." }, cors);
+        const body = await readJson(req, 1_000_000);
+        const who: Caller = { wallet: conn.wallet, source: conn.name, scopes: conn.scopes };
+        const mcp = mcpServerFor(ctx, who);
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        res.on("close", () => { void transport.close(); void mcp.close(); });
+        for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+        await mcp.connect(transport);
+        await transport.handleRequest(req as IncomingMessage & { auth?: never }, res, body);
+        return;
+      }
+
+      // ── REST ──
+      const wallet = auth.session((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
+      // signed-in pages refresh every 2 s: limit per wallet; anonymous calls (sign-in) per IP
+      if (!(wallet ? limiter.ok(`w:${wallet}`, 400) : limiter.ok(`ip:${ip}`, 60))) return send(res, 429, { error: "Too many requests; slow down." }, cors);
+      if (url.pathname === "/v1/auth/challenge" && req.method === "POST") {
+        const b = (await readJson(req)) as { wallet?: string };
+        return send(res, 200, auth.challenge(String(b.wallet ?? "")), cors);
+      }
+      if (url.pathname === "/v1/auth/verify" && req.method === "POST") {
+        const b = (await readJson(req)) as { message?: string; signature?: string };
+        return send(res, 200, auth.verify(String(b.message ?? ""), String(b.signature ?? "")), cors);
+      }
+      if (!wallet) return send(res, 401, { error: "Sign in with your wallet first." }, cors);
+      const who: Caller = { wallet, source: "Arqen app", scopes: ALL_SCOPES };
+      const parts = url.pathname.split("/").filter(Boolean); // v1, x, id, action
+
+      if (url.pathname === "/v1/me" && req.method === "GET") {
+        auth.ensureOwner(wallet);
+        const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "get_overview")!, {});
+        return send(res, 200, {
+          wallet, agent: o.keys.address(wallet), overview: out.data ?? null,
+          requests: store.strategiesOf(wallet).filter((s) => s.liveRequest).map((s) => ({ strategyId: s.id, name: s.name, rules: ctx.core.describe(s.spec), current: s.liveRequest!.specHash === s.specHash, ...s.liveRequest })),
+        }, cors);
+      }
+      if (parts[1] === "connections") {
+        if (req.method === "GET") return send(res, 200, { connections: store.d.connections.filter((c) => c.wallet === wallet && !c.revokedAt).map(({ keyHash: _k, ...c }) => c) }, cors);
+        if (req.method === "POST") {
+          const b = (await readJson(req)) as { name?: string; scopes?: Scope[] };
+          const scopes = (b.scopes ?? [...ALL_SCOPES]).filter((s) => ALL_SCOPES.includes(s));
+          const { connection, key } = auth.createConnection(wallet, String(b.name ?? "AI tool"), scopes);
+          store.log(wallet, "Arqen app", `connected ${connection.name}`);
+          return send(res, 200, { connection: { ...connection, keyHash: undefined }, key, link: `${o.publicUrl}/mcp/${key}` }, cors);
+        }
+        if (req.method === "DELETE" && parts[2]) {
+          auth.revokeConnection(wallet, parts[2]);
+          store.log(wallet, "Arqen app", "revoked a connection");
+          return send(res, 200, { ok: true }, cors);
+        }
+      }
+      if (parts[1] === "strategies" && parts[2]) {
+        const s = store.strategy(wallet, parts[2]);
+        if (req.method === "GET") {
+          const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "get_strategy")!, { strategy_id: s.id });
+          return send(res, 200, out.data ?? {}, cors);
+        }
+        if (req.method === "POST" && parts[3] === "pause") { ctx.engine.pause(s, "paused by the owner"); return send(res, 200, { ok: true }, cors); }
+        if (req.method === "POST" && parts[3] === "resume") { s.pausedReason = undefined; s.failures = 0; ctx.engine.start(s); store.log(wallet, "Arqen app", `resumed ${s.name}`); return send(res, 200, { ok: true }, cors); }
+        if (req.method === "POST" && parts[3] === "end") return send(res, 200, { message: await ctx.engine.end(s) }, cors);
+      }
+      if (parts[1] === "requests" && parts[2] && req.method === "POST") {
+        const s = store.strategy(wallet, parts[2]);
+        const r = s.liveRequest;
+        if (!r || r.status !== "pending") throw new UserError("There is no pending request for this strategy.");
+        if (r.specHash !== s.specHash || r.version !== s.version) {
+          r.status = "stale";
+          store.save();
+          throw new UserError("The rules changed after this request was made. Ask your AI tool to request again, then review the new rules.");
+        }
+        if (parts[3] === "approve-tx") {
+          const agent = await o.keys.ensure(wallet); // the owner's agent key is assigned on the first approval
+          const tx = await o.live.buildGrantTx(wallet, agent, r.caps, (s.spec as { market: string }).market);
+          return send(res, 200, { transaction: tx, caps: r.caps, rules: ctx.core.describe(s.spec) }, cors);
+        }
+        if (parts[3] === "submit" && o.live.submitSigned) {
+          const b = (await readJson(req, 64_000)) as { transaction?: string };
+          const sig = await o.live.submitSigned(wallet, String(b.transaction ?? ""));
+          return send(res, 200, { ok: true, signature: sig }, cors);
+        }
+        if (parts[3] === "confirm") {
+          const agent = o.keys.address(wallet);
+          const g = agent ? await o.live.readGrant(wallet, agent) : null;
+          const want = r.caps;
+          if (!g || g.paused || g.perTradeUsd > want.perTradeUsd + 1e-6 || g.perDayUsd > want.perDayUsd + 1e-6 || g.maxLeverage > want.maxLeverage) {
+            throw new UserError("The on-chain permission is missing or doesn't match this request yet. Wait a few seconds and try again.");
+          }
+          r.status = "approved";
+          r.decidedAt = Date.now();
+          s.mode = "live";
+          s.position = null;
+          s.failures = 0;
+          ctx.engine.start(s);
+          store.log(wallet, "Arqen app", `approved live trading for ${s.name}`);
+          return send(res, 200, { ok: true, strategy: s.id, mode: s.mode }, cors);
+        }
+        if (parts[3] === "reject") {
+          r.status = "rejected";
+          r.decidedAt = Date.now();
+          store.log(wallet, "Arqen app", `rejected live trading for ${s.name}`);
+          return send(res, 200, { ok: true }, cors);
+        }
+      }
+      if (url.pathname === "/v1/activity" && req.method === "GET") {
+        return send(res, 200, { activity: store.d.activity.filter((a) => a.wallet === wallet).slice(-100).reverse() }, cors);
+      }
+      return send(res, 404, { error: "Not found." }, cors);
+    } catch (e) {
+      if (e instanceof UserError) return send(res, 400, { error: e.message }, cors);
+      console.error(JSON.stringify({ t: new Date().toISOString(), e: "http_error", path: url.pathname.replace(/ak_[A-Za-z0-9_-]+/, "ak_…"), err: String(e) }));
+      return send(res, 500, { error: "Something went wrong on our side. Nothing was changed." }, cors);
+    }
+  });
+  server.listen(o.port);
+  return server;
+}
