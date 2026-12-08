@@ -12,7 +12,9 @@
 //   POST /v1/faucet (devnet test USDC), GET /v1/revoke-tx + POST /v1/revoke (turn the agent off on chain)
 //   GET  /v1/activity, GET /health
 //   public: GET /v1/presets, GET /v1/tokens/search?q=, GET /v1/scanner?list=new|trending|movers&venue=all|launchpads|dexes
-//   POST /v1/backtest {spec, days?}, POST /v1/strategies {spec}, GET /v1/strategies, POST /v1/strategies/:id/{practice,request-live}
+//   POST /v1/backtest {spec, days?}, POST /v1/strategies {spec}, GET /v1/strategies
+//     (spec.market "auto" + spec.universe {list, venue, min_liquidity_usd}: the token is picked from the live scanner)
+//   POST /v1/strategies/:id/{practice,request-live}
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -21,7 +23,78 @@ import type { AgentKeys } from "./keys";
 import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
 import { runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
 import { CATALOG } from "./catalog";
-import { scanTokens, searchToken, type ScanList, type ScanVenue } from "./tokens";
+import { scanTokens, searchToken, type ScanList, type ScanVenue, type TokenView } from "./tokens";
+
+// ── Auto-pick: spec.market = "auto" + spec.universe → the token on the live scanner that fits the strategy ──
+const LISTS: readonly ScanList[] = ["new", "trending", "movers"];
+const VENUES: readonly ScanVenue[] = ["all", "launchpads", "dexes"];
+export interface PickedToken { mint: string; symbol: string; dex: string | null; liquidityUsd: number }
+/** Best token for a universe: liquid enough, priced, then most traded (fresh launches) or first in the list. */
+export function pickFromScanner(tokens: readonly TokenView[], minLiquidityUsd: number, list: ScanList): TokenView | null {
+  const ok = tokens.filter((t) => t.priceUsd && t.priceUsd > 0 && t.liquidityUsd >= minLiquidityUsd && t.pools.length);
+  if (!ok.length) return null;
+  return list === "new" ? [...ok].sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0]! : ok[0]!;
+}
+async function autoCandidates(spec: Record<string, unknown>): Promise<TokenView[]> {
+  const universe = spec.universe as { list?: string; venue?: string; min_liquidity_usd?: number } | undefined;
+  const list = LISTS.includes(universe?.list as ScanList) ? (universe!.list as ScanList) : "trending";
+  const venue = VENUES.includes(universe?.venue as ScanVenue) ? (universe!.venue as ScanVenue) : "all";
+  const minLiq = Math.max(0, Number(universe?.min_liquidity_usd ?? 10_000) || 0);
+  const out: TokenView[] = [];
+  for (const v of venue === "all" ? (["all"] as ScanVenue[]) : [venue, "all" as ScanVenue]) {
+    let rest = [...(await scanTokens(list, v)).tokens];
+    for (let best = pickFromScanner(rest, minLiq, list); best && out.length < 3; best = pickFromScanner(rest, minLiq, list)) {
+      if (!out.some((t) => t.mint === best!.mint)) out.push(best);
+      rest = rest.filter((t) => t.mint !== best!.mint);
+    }
+    if (out.length) break;
+  }
+  if (!out.length) throw new UserError("No token on the live scanner fits this strategy right now. Try again in a minute, or choose a token yourself.");
+  return out;
+}
+function withToken(spec: Record<string, unknown>, t: TokenView): { spec: unknown; picked: PickedToken } {
+  const { universe: _u, ...rest } = spec;
+  const name = typeof rest.name === "string" && rest.name ? `${rest.name} · ${t.symbol}`.slice(0, 80) : undefined;
+  return { spec: { ...rest, market: t.arqenMarket ?? t.mint, ...(name ? { name } : {}) }, picked: { mint: t.mint, symbol: t.symbol, dex: t.pools[0]?.dex ?? null, liquidityUsd: t.liquidityUsd } };
+}
+const isAuto = (spec: unknown): spec is Record<string, unknown> => !!spec && typeof spec === "object" && (spec as { market?: unknown }).market === "auto";
+const dropUniverse = (spec: unknown) => {
+  if (!spec || typeof spec !== "object" || !("universe" in spec)) return spec;
+  const { universe: _u, ...rest } = spec as Record<string, unknown>;
+  return rest;
+};
+/** Auto-pick for a backtest: the first candidate with enough history (a minutes-old launch has none yet). */
+async function backtestAuto(spec: unknown, run: (spec: unknown) => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  if (!isAuto(spec)) return run(dropUniverse(spec));
+  let last: unknown;
+  for (const t of await autoCandidates(spec)) {
+    const w = withToken(spec, t);
+    try {
+      return { ...(await run(w.spec)), pickedToken: w.picked, spec: w.spec };
+    } catch (e) {
+      last = e;
+      if (!(e instanceof Error && /Not enough market history/.test(e.message))) throw e;
+    }
+  }
+  throw last instanceof Error ? last : new UserError("Not enough market history for this test yet.");
+}
+async function resolveAuto(spec: unknown): Promise<{ spec: unknown; picked: PickedToken | null }> {
+  if (!isAuto(spec)) return { spec: dropUniverse(spec), picked: null };
+  return withToken(spec, (await autoCandidates(spec))[0]!);
+}
+/** A search answers within 8 s; a slow one keeps filling the cache and the page asks again. */
+async function searchWithin(q: string, ms = 8_000): Promise<{ tokens: TokenView[]; loading?: true }> {
+  let timer: NodeJS.Timeout | undefined;
+  const slow = new Promise<null>((r) => { timer = setTimeout(() => r(null), ms); });
+  const search = searchToken(q);
+  search.catch(() => undefined); // a late failure after the timeout must not go unhandled
+  try {
+    const out = await Promise.race([search, slow]);
+    return out ? { tokens: out } : { tokens: [], loading: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface LiveChain {
   /** Unsigned tx (base64) the owner signs: token allowance for `budget` + the agent grant with these caps. */
@@ -153,7 +226,7 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         return send(res, 200, { presets: CATALOG.map(({ id, name, tagline, description, category, risk, needsToken, spec }) => ({ id, name, tagline, description, category, risk, needsToken, spec })) }, cors);
       }
       if (url.pathname === "/v1/tokens/search" && req.method === "GET") {
-        return send(res, 200, { tokens: await searchToken(url.searchParams.get("q") ?? "") }, cors);
+        return send(res, 200, await searchWithin(url.searchParams.get("q") ?? ""), cors);
       }
       if (url.pathname === "/v1/scanner" && req.method === "GET") {
         const list = (url.searchParams.get("list") ?? "trending") as ScanList;
@@ -224,11 +297,13 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
       if (url.pathname === "/v1/backtest" && req.method === "POST") {
         const b = (await readJson(req)) as { spec?: unknown; days?: number };
         const days = Number.isFinite(Number(b.days)) ? Math.min(30, Math.max(1, Math.round(Number(b.days)))) : 7; // default 7, clamped 1–30
-        return send(res, 200, await toolRest("test_strategy", { spec: b.spec, days }), cors);
+        return send(res, 200, await backtestAuto(b.spec, (spec) => toolRest("test_strategy", { spec, days }) as Promise<Record<string, unknown>>), cors);
       }
       if (url.pathname === "/v1/strategies" && req.method === "POST") {
         const b = (await readJson(req)) as { spec?: unknown };
-        return send(res, 200, { strategy: await toolRest("create_strategy", { spec: b.spec }) }, cors);
+        const auto = await resolveAuto(b.spec);
+        const strategy = await toolRest("create_strategy", { spec: auto.spec });
+        return send(res, 200, { strategy: auto.picked ? { ...strategy, pickedToken: auto.picked } : strategy }, cors);
       }
       if (url.pathname === "/v1/strategies" && req.method === "GET") {
         return send(res, 200, await toolRest("list_strategies", {}), cors);
