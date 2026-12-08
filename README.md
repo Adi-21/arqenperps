@@ -74,6 +74,21 @@ to that owner and that agent address: a key copied onto another account doesn't 
 5. **Go live.** The AI can only *request* real money. You review the rules + limits in the Arqen app and sign them
    on chain. If the rules changed after the request, approval is refused.
 
+## On devnet now
+
+Program `EVaVKqS98gdJpt6hA1LeeLHZLdefiPJNnYa6Fj3LaomY`. A fresh owner with **0 SOL**, end to end
+(`ts/scripts/devnet-agents-smoke.ts`):
+
+| Step | Transaction |
+|---|---|
+| Test USDC (Arqen pays the gas) | [view](https://explorer.solana.com/tx/1YRMuayeTkk7tWjSWWKUjncJbHLHoYGX1s1C2qoLBvAHS8XcKksYgvhxKBYgds7tfBTHpsgvWeQC7y2y5D3cV5K?cluster=devnet) |
+| Owner signs limits: $20/trade, $60/day, 3x, $200 budget, 7 days | [view](https://explorer.solana.com/tx/4Krtq2RBinjs7W5UB9cprZdVuw31gofbeQ2zGCHXVR32fK7oMwNqHd9xNabAtQwaSmtRDiSGVtMXndkb9ofVdeQ2?cluster=devnet) |
+| Agent opens long SOL, $10 at 2x, collateral from the owner's wallet | [view](https://explorer.solana.com/tx/EbgGC5iXxiDPf2RrHVg2bYXfSygN2ZaMF1BwDpQ8y99SHvpXmhS3QoFQv6YeYevpGsCmqDHRdzTtroieyBWSpTP?cluster=devnet) |
+| Agent closes; payout only to the owner | [view](https://explorer.solana.com/tx/4RhGh3wmHoRdGUfynPrFtWvbn7K1Axtgtu8qaoVXwFG8hQBgb7Wz5Sr2o2DJehGJb7tyNQxpigGLSR7TzJoYWKeZ?cluster=devnet) |
+| A $30 trade → refused by the program ("Over the agent's per-trade limit") | — |
+| Owner turns the agent off | [view](https://explorer.solana.com/tx/3e1AuYVZ5HRe1AZGG6NjvRiaHb8xwwuZwFy4r6dsZXYphno9BA8UKjLHi73YXqhZkfU3dfFQNWEjcpwBdYPQP5Jx?cluster=devnet) |
+| The agent tries again → refused (no permission) | — |
+
 ## Connect your AI
 
 Sign in with your Solana wallet (a signed message, no transaction, no email, **no KYC**), open **Connect AI**, and
