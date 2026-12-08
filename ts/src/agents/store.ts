@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { OAuthClient, OAuthCode } from "./oauth";
 
 export type Scope = "read" | "build" | "paper" | "request_live";
 export const ALL_SCOPES: readonly Scope[] = ["read", "build", "paper", "request_live"];
@@ -29,6 +30,13 @@ export interface Connection {
   createdAt: number;
   lastUsedAt?: number;
   revokedAt?: number;
+  /** "link" = personal key/link (default); "oauth" = the tool signed in with one URL and the owner approved it. */
+  kind?: "link" | "oauth";
+  /** Which tool it is (claude, chatgpt, cursor, …), for icons. */
+  client?: string;
+  oauthClientId?: string;
+  /** sha256 of the current refresh token (rotated on every refresh). */
+  refreshTokenHash?: string;
 }
 
 export type StrategyMode = "paper" | "live";
@@ -112,9 +120,13 @@ interface Data {
   nonces: Record<string, { wallet: string; exp: number }>;
   /** Network fees + rent the sponsor paid (last 48 h), for the spend limits. */
   gas: GasEntry[];
+  /** AI tools that registered themselves (OAuth dynamic client registration). */
+  oauthClients?: OAuthClient[];
+  /** One-time sign-in codes (sha256 only), valid 5 minutes. */
+  oauthCodes?: OAuthCode[];
 }
 
-const empty = (): Data => ({ owners: {}, connections: [], strategies: [], trades: [], activity: [], nonces: {}, gas: [] });
+const empty = (): Data => ({ owners: {}, connections: [], strategies: [], trades: [], activity: [], nonces: {}, gas: [], oauthClients: [], oauthCodes: [] });
 export const newId = (prefix: string) => `${prefix}_${randomBytes(8).toString("hex")}`;
 
 export class Store {

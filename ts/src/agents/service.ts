@@ -28,6 +28,8 @@ export interface BootOptions {
   sessionSecret: Buffer;
   port: number;
   publicUrl: string;
+  /** The Arqen app (OAuth consent page + docs); default https://perps.arqen.trade. */
+  appUrl?: string;
   domain: string;
   allowedOrigins: string[];
   symbols?: string[];
@@ -59,6 +61,7 @@ export function boot(o: BootOptions) {
   const server = startServer({ store: o.store, core, engine, agentOf: (w) => o.keys.address(w) }, auth, o.store, {
     port: o.port,
     publicUrl: o.publicUrl,
+    appUrl: o.appUrl,
     allowedOrigins: o.allowedOrigins,
     live,
     keys: o.keys,

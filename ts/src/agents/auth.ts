@@ -80,6 +80,11 @@ export class Auth {
     return p.e > this.now() ? p.w : null;
   }
 
+  /** A separate 32-byte key for another purpose (e.g. OAuth), derived from the service secret. */
+  subKey(label: string): Buffer {
+    return createHmac("sha256", this.secret).update(`arqen-agents-subkey:${label}`).digest();
+  }
+
   private sign(p: object) {
     const body = b64u(Buffer.from(JSON.stringify(p)));
     return `${body}.${b64u(createHmac("sha256", this.secret).update(body).digest())}`;
@@ -120,6 +125,7 @@ export class Auth {
     const c = this.store.d.connections.find((x) => x.id === id && x.wallet === wallet);
     if (!c) throw new UserError("No such connection.");
     c.revokedAt = this.now();
+    c.refreshTokenHash = undefined;
     this.store.save();
   }
 }

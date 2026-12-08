@@ -5,6 +5,7 @@
 //   SPONSOR_KEYPAIR    path or JSON array: pays network fees + rent for agents; holds no user money
 //   AGENTS_SECRET_FILE file with 64 hex chars (or AGENTS_SECRET): signs sessions, encrypts local agent keys
 //   STORE_PATH (./.data/agents.json), PORT (8790), PUBLIC_URL (http://localhost:8790), DOMAIN, ALLOWED_ORIGINS
+//   APP_URL (https://perps.arqen.trade): the Arqen app with the AI-tool sign-in page (/authorize)
 //   KEEPER_KEYPAIR     optional: run the price keeper in this process; FAUCET_MINT optional (devnet test USDC)
 import { PublicKey } from "@solana/web3.js";
 import { readFileSync } from "node:fs";
@@ -35,6 +36,7 @@ boot({
   sessionSecret: secret,
   port,
   publicUrl,
+  appUrl: process.env.APP_URL || undefined,
   domain: env("DOMAIN", new URL(publicUrl).host),
   allowedOrigins: env("ALLOWED_ORIGINS", publicUrl).split(",").map((s) => s.trim()),
   faucetMint: process.env.FAUCET_MINT ? new PublicKey(process.env.FAUCET_MINT) : undefined,

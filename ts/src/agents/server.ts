@@ -1,6 +1,10 @@
 // Arqen Agents HTTP server: MCP for AI tools + a small REST API for the Arqen app.
-//   POST /mcp                  MCP (stateless streamable HTTP); auth: "Authorization: Bearer ak_…"
+//   POST /mcp                  MCP (stateless streamable HTTP); auth: "Authorization: Bearer <OAuth access token | ak_… key>"
+//                              no/invalid token → 401 + WWW-Authenticate, which starts "connect with one URL" in the AI tool
 //   POST /mcp/ak_…             the same, for AI tools that only take a link (the link works like a key)
+//   OAuth (see oauth.ts): /.well-known/oauth-protected-resource[/mcp], /.well-known/oauth-authorization-server[/mcp],
+//     /.well-known/openid-configuration, POST /oauth/register, GET /oauth/authorize (→ {appUrl}/authorize?request=…),
+//     POST /oauth/token, POST /oauth/revoke; consent page API: GET /v1/oauth/request?request=, POST /v1/oauth/decision
 //   POST /v1/auth/challenge    {wallet} → {message}            sign it with the wallet (no transaction, no cost)
 //   POST /v1/auth/verify       {message, signature} → {token}  7-day session (Authorization: Bearer <token>)
 //   GET  /v1/me                owner, agent key, strategies, live requests, on-chain wallet
@@ -20,6 +24,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Auth } from "./auth";
 import type { AgentKeys } from "./keys";
+import { OAuth, type OAuthResult } from "./oauth";
 import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
 import { runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
 import { CATALOG } from "./catalog";
@@ -113,8 +118,10 @@ export interface LiveChain {
 export interface ServerOpts {
   port: number;
   allowedOrigins: string[];
-  /** Public base URL, used to build the personal MCP link. */
+  /** Public base URL, used to build the personal MCP link; also the OAuth issuer. */
   publicUrl: string;
+  /** The Arqen app: hosts the OAuth consent page (/authorize) and the docs. Default https://perps.arqen.trade. */
+  appUrl?: string;
   live: LiveChain;
   keys: AgentKeys;
   /** Static web page (sign in, connect AI, approvals, live view). Returns false if the path isn't one of its files. */
@@ -154,6 +161,33 @@ async function readJson(req: IncomingMessage, limit = 256_000): Promise<unknown>
   }
 }
 
+/** OAuth token/revoke bodies are form-encoded (RFC 6749); JSON is accepted too. Only string values are kept. */
+async function readForm(req: IncomingMessage): Promise<Record<string, string | undefined>> {
+  const chunks: Buffer[] = [];
+  let n = 0;
+  for await (const c of req) {
+    n += (c as Buffer).length;
+    if (n > 16_000) throw new UserError("Request too large.");
+    chunks.push(c as Buffer);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  let raw: Record<string, unknown> = {};
+  if ((req.headers["content-type"] ?? "").includes("application/json")) {
+    try {
+      raw = (JSON.parse(text || "{}") as Record<string, unknown>) ?? {};
+    } catch {
+      raw = {};
+    }
+  } else raw = Object.fromEntries(new URLSearchParams(text));
+  return Object.fromEntries(Object.entries(raw).filter(([, v]) => typeof v === "string")) as Record<string, string>;
+}
+
+const WELL_KNOWN_RESOURCE = new Set(["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]);
+const WELL_KNOWN_AS = new Set(["/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration"]);
+const OAUTH_PUBLIC = new Set(["/oauth/register", "/oauth/token", "/oauth/revoke"]);
+/** Discovery + token endpoints are called by AI tools (some from a browser): open CORS, no cookies are ever used. */
+const PUBLIC_CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "GET, POST, OPTIONS" };
+
 /** Per-key sliding window: 60 calls per minute. */
 class Limiter {
   private hits = new Map<string, number[]>();
@@ -184,13 +218,22 @@ const toContent = (o: ToolOut) =>
 
 export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpts) {
   const limiter = new Limiter();
+  const oauth = new OAuth(store, auth.subKey("oauth"), o.publicUrl, (o.appUrl ?? "https://perps.arqen.trade").replace(/\/$/, ""));
+  const sendOAuth = (res: ServerResponse, r: OAuthResult, headers: Record<string, string>) => {
+    if ("location" in r) return void res.writeHead(302, { location: r.location, "cache-control": "no-store" }).end();
+    if ("text" in r) return void res.writeHead(r.status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...headers }).end(r.text);
+    return send(res, r.status, r.json, headers);
+  };
   const server = createServer(async (req, res) => {
     const origin = req.headers.origin ?? "";
-    const cors: Record<string, string> = o.allowedOrigins.includes(origin)
-      ? { "access-control-allow-origin": origin, "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "GET, POST, DELETE, OPTIONS", vary: "origin" }
-      : {};
-    if (req.method === "OPTIONS") return void res.writeHead(204, cors).end();
     const url = new URL(req.url ?? "/", "http://x");
+    const publicPath = WELL_KNOWN_RESOURCE.has(url.pathname) || WELL_KNOWN_AS.has(url.pathname) || OAUTH_PUBLIC.has(url.pathname);
+    const cors: Record<string, string> = publicPath
+      ? PUBLIC_CORS
+      : o.allowedOrigins.includes(origin)
+        ? { "access-control-allow-origin": origin, "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "GET, POST, DELETE, OPTIONS", "access-control-expose-headers": "www-authenticate", vary: "origin" }
+        : {};
+    if (req.method === "OPTIONS") return void res.writeHead(204, cors).end();
     const ip = (req.headers["cf-connecting-ip"] as string | undefined) ?? req.socket.remoteAddress ?? "?";
     try {
       if (req.method === "GET" && o.web && !url.pathname.startsWith("/v1/") && !url.pathname.startsWith("/mcp") && o.web(url.pathname, res)) return;
@@ -199,11 +242,37 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         return send(res, 200, { ok: true, strategies: store.d.strategies.length, running: store.d.strategies.filter((s) => s.status === "running").length, gas }, cors);
       }
 
+      // ── OAuth: "connect with one URL" ──
+      if (req.method === "GET" && WELL_KNOWN_RESOURCE.has(url.pathname)) return send(res, 200, oauth.resourceMetadata(), cors);
+      if (req.method === "GET" && WELL_KNOWN_AS.has(url.pathname)) return send(res, 200, oauth.asMetadata(), cors);
+      if (url.pathname === "/oauth/authorize" && req.method === "GET") return sendOAuth(res, oauth.authorize(Object.fromEntries(url.searchParams)), {});
+      if (OAUTH_PUBLIC.has(url.pathname)) {
+        if (req.method !== "POST") return send(res, 405, { error: "invalid_request", error_description: "Use POST." }, cors);
+        if (url.pathname === "/oauth/register") {
+          if (!limiter.ok(`oauth-reg:${ip}`, 20)) return send(res, 429, { error: "slow_down", error_description: "Too many requests; slow down." }, cors);
+          return sendOAuth(res, oauth.register(await readJson(req, 16_000).catch(() => ({}))), cors);
+        }
+        const b = await readForm(req);
+        if (url.pathname === "/oauth/token") {
+          if (!limiter.ok(`oauth-tok:${ip}:${b.client_id ?? ""}`, 60)) return send(res, 429, { error: "slow_down", error_description: "Too many requests; slow down." }, cors);
+          return sendOAuth(res, oauth.token(b), cors);
+        }
+        if (!limiter.ok(`oauth-rev:${ip}`, 30)) return send(res, 429, { error: "slow_down", error_description: "Too many requests; slow down." }, cors);
+        return sendOAuth(res, oauth.revoke(b), cors);
+      }
+
       // ── MCP ──
       if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
-        const key = url.pathname.startsWith("/mcp/") ? url.pathname.slice(5) : (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-        const conn = auth.connectionForKey(key);
-        if (!conn) return send(res, 401, { error: "Missing or revoked Arqen Agents key. Create one in the Arqen app → Agents → Connect AI." }, cors);
+        const pathKey = url.pathname.length > 5 ? url.pathname.slice(5) : null; // "/mcp/" alone = no key in the path
+        const bearer = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "").trim();
+        const conn = pathKey ? auth.connectionForKey(pathKey) : bearer.startsWith("ak_") ? auth.connectionForKey(bearer) : oauth.connectionForAccessToken(bearer);
+        if (!conn)
+          return send(
+            res,
+            401,
+            { error: "invalid_token", error_description: "Connect Arqen Agents from your AI tool (paste the MCP URL and sign in), or use a valid personal link." },
+            { ...cors, "www-authenticate": oauth.challengeHeader(req.method === "POST") },
+          );
         if (!limiter.ok(`mcp:${conn.id}`)) return send(res, 429, { error: "Too many requests; slow down." }, cors);
         if (req.method !== "POST") return send(res, 405, { error: "Use POST." }, cors);
         const body = await readJson(req, 1_000_000);
@@ -243,6 +312,12 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         return send(res, 200, auth.verify(String(b.message ?? ""), String(b.signature ?? "")), cors);
       }
       if (!wallet) return send(res, 401, { error: "Sign in with your wallet first." }, cors);
+      if (url.pathname === "/v1/oauth/request" && req.method === "GET") return send(res, 200, oauth.requestInfo(url.searchParams.get("request")), cors);
+      if (url.pathname === "/v1/oauth/decision" && req.method === "POST") {
+        if (!limiter.ok(`oauth-dec:${wallet}`, 20)) return send(res, 429, { error: "Too many requests; slow down." }, cors);
+        const b = (await readJson(req, 16_000)) as { request?: unknown; approve?: unknown };
+        return send(res, 200, oauth.decision(wallet, b.request, b.approve), cors);
+      }
       const who: Caller = { wallet, source: "Arqen app", scopes: ALL_SCOPES };
       const parts = url.pathname.split("/").filter(Boolean); // v1, x, id, action
 
@@ -274,7 +349,12 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         return send(res, 200, { ok: true, signature: sig }, cors);
       }
       if (parts[1] === "connections") {
-        if (req.method === "GET") return send(res, 200, { connections: store.d.connections.filter((c) => c.wallet === wallet && !c.revokedAt).map(({ keyHash: _k, ...c }) => c) }, cors);
+        if (req.method === "GET")
+          return send(res, 200, {
+            connections: store.d.connections
+              .filter((c) => c.wallet === wallet && !c.revokedAt)
+              .map(({ keyHash: _k, refreshTokenHash: _r, oauthClientId: _o, ...c }) => ({ ...c, kind: c.kind ?? "link" })),
+          }, cors);
         if (req.method === "POST") {
           const b = (await readJson(req)) as { name?: string; scopes?: Scope[] };
           const scopes = (b.scopes ?? [...ALL_SCOPES]).filter((s) => ALL_SCOPES.includes(s));
