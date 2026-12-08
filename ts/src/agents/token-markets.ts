@@ -20,7 +20,7 @@ export const fetchTokenPrices: PriceFetch = async (mints) => {
   const out = new Map<string, number>();
   for (let i = 0; i < mints.length; i += BATCH) {
     const chunk = mints.slice(i, i + BATCH);
-    const body = (await getJson(`${MARKET_DATA_API}/simple/networks/solana/token_price/${chunk.join(",")}`)) as { data?: { attributes?: { token_prices?: Record<string, string | null> } } };
+    const body = (await getJson(`${MARKET_DATA_API}/simple/networks/solana/token_price/${chunk.join(",")}`, undefined, true)) as { data?: { attributes?: { token_prices?: Record<string, string | null> } } };
     for (const [mint, p] of Object.entries(body.data?.attributes?.token_prices ?? {})) {
       const n = Number(p);
       if (Number.isFinite(n) && n > 0) out.set(mint, n);

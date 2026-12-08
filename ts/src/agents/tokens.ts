@@ -226,7 +226,7 @@ export function rankMovers(tokens: TokenView[]): TokenView[] {
 }
 
 const SCAN_LISTS: readonly ScanList[] = ["trending", "new", "movers"];
-const SCAN_FRESH_MS = 60_000; // older than this → refreshed in the background (the answer still comes from cache)
+const SCAN_FRESH_MS = 3 * 60_000; // older than this → refreshed in the background (the answer still comes from cache); the upstream allows only a few calls a minute
 const SCAN_COLD_WAIT_MS = 6_000; // a request with no list yet waits at most this long
 const SCAN_MAX_AGE_MS = 5 * 60_000; // the background refresh yields to backtests only while the list is younger
 const LAUNCHPAD_MIN = 5;

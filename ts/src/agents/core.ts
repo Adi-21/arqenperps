@@ -27,7 +27,7 @@ export function makeBrain(): Brain {
     canEnter: (spec, st, nowMs) => canEnter(spec as PerpStrategySpec, { dayPnlUsd: st.dayPnlUsd, lastLossAt: st.lastLossAt ?? null }, nowMs),
     history: async (market, tf, bars) => {
       await ensurePricePool(market);
-      return history(market, tf as Timeframe, bars);
+      return history(market, tf as Timeframe, bars, { background: true }); // waits behind backtests and search
     },
   };
 }

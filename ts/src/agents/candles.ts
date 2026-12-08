@@ -106,45 +106,99 @@ export function convertToUsd(tokenInSol: readonly Bar[], solUsd: readonly Bar[])
 // ---------- network ----------
 
 let nextCallAt = 0;
+/** Extra spacing learned from the upstream's 429s: grows when it says slow down, shrinks back on success. */
+let learnedGapMs = 0;
+const MAX_GAP_MS = 12_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let inFlight = 0;
 /** Market-data calls waiting or running right now (the scanner's background refresh yields to them). */
 export const marketDataBusy = () => inFlight;
 
-/** One paced queue for every call to the market-data API (candles, token search, scanner). */
-export async function getJson(url: string, delayMs = 2_100): Promise<unknown> {
+interface Job {
+  url: string;
+  delayMs: number;
+  background: boolean;
+  attempt: number;
+  resolve: (v: unknown) => void;
+  reject: (e: unknown) => void;
+}
+const jobs: Job[] = [];
+let pumping = false;
+/** Upstream answers since start (logged once a minute when anything was rate limited). */
+const upstream = { ok: 0, limited: 0, failed: 0 };
+let statsTimer: NodeJS.Timeout | null = null;
+
+/**
+ * One paced queue for every call to the market-data API (candles, token search, scanner, practice prices).
+ * Calls go out one at a time, `delayMs` apart, so concurrent callers never burst past the upstream limit.
+ * Background work (the engine's warm-up and price polls) waits behind anything a person is waiting for
+ * (backtests, token search, the scanner).
+ */
+export function getJson(url: string, delayMs = 2_100, background = false): Promise<unknown> {
   inFlight++;
-  try {
-    return await getJsonPaced(url, delayMs);
-  } finally {
+  return new Promise<unknown>((resolve, reject) => {
+    jobs.push({ url, delayMs, background, attempt: 0, resolve, reject });
+    void pump();
+  }).finally(() => {
     inFlight--;
-  }
+  });
 }
 
-async function getJsonPaced(url: string, delayMs: number): Promise<unknown> {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const wait = nextCallAt - Date.now();
-    if (wait > 0) await sleep(wait);
-    nextCallAt = Date.now() + delayMs;
-    const res = await fetch(url, { headers: HEADERS });
-    if (res.status === 429 || res.status >= 500) {
-      nextCallAt = Date.now() + 15_000 * (attempt + 1);
-      continue;
-    }
-    if (!res.ok) throw new Error(`Price history is unavailable right now (HTTP ${res.status}).`);
-    return res.json();
+async function pump(): Promise<void> {
+  if (pumping) return;
+  pumping = true;
+  if (!statsTimer) {
+    statsTimer = setInterval(() => {
+      if (upstream.limited || upstream.failed) console.log(JSON.stringify({ t: new Date().toISOString(), e: "market_data", ...upstream, queued: jobs.length, gapMs: Math.round(learnedGapMs) }));
+      upstream.ok = upstream.limited = upstream.failed = 0;
+    }, 60_000);
+    statsTimer.unref?.();
   }
-  throw new Error("Price history is busy right now. Try again in a minute.");
+  try {
+    while (jobs.length) {
+      const i = jobs.findIndex((j) => !j.background);
+      const job = jobs.splice(i >= 0 ? i : 0, 1)[0]!;
+      const wait = nextCallAt - Date.now();
+      if (wait > 0) await sleep(wait);
+      nextCallAt = Date.now() + Math.max(job.delayMs, learnedGapMs);
+      try {
+        const res = await fetch(job.url, { headers: HEADERS });
+        if (res.status === 429 || res.status >= 500) {
+          upstream.limited++;
+          // slow the whole queue down (it's one shared upstream limit), then retry this call first
+          learnedGapMs = Math.min(MAX_GAP_MS, Math.max(job.delayMs, learnedGapMs) * 1.5);
+          const after = Number(res.headers.get("retry-after"));
+          nextCallAt = Date.now() + (Number.isFinite(after) && after > 0 ? Math.min(after, 60) * 1000 : Math.max(5_000, learnedGapMs * 2) * (job.attempt + 1));
+          if (++job.attempt >= 6) job.reject(new Error("Price history is busy right now. Try again in a minute."));
+          else jobs.unshift(job); // its turn again once the wait is over
+          continue;
+        }
+        if (!res.ok) {
+          upstream.failed++;
+          job.reject(new Error(`Price history is unavailable right now (HTTP ${res.status}).`));
+          continue;
+        }
+        upstream.ok++;
+        learnedGapMs = learnedGapMs > job.delayMs ? learnedGapMs * 0.97 : 0; // creep back toward the configured pace
+        job.resolve(await res.json());
+      } catch (e) {
+        upstream.failed++;
+        job.reject(e);
+      }
+    }
+  } finally {
+    pumping = false;
+  }
 }
 
 const TF_PATH: Record<Timeframe, [string, number]> = { "1m": ["minute", 1], "5m": ["minute", 5], "15m": ["minute", 15], "1h": ["hour", 1] };
 
 /** One page of candles ending before `beforeSec`, oldest first, priced in USD or in the pool's quote token. */
-async function page(market: string, tf: Timeframe, beforeSec: number, inQuote: boolean, delayMs: number): Promise<Bar[]> {
+async function page(market: string, tf: Timeframe, beforeSec: number, inQuote: boolean, delayMs: number, background = false): Promise<Bar[]> {
   const [period, agg] = TF_PATH[tf];
   const q = new URLSearchParams({ aggregate: String(agg), before_timestamp: String(beforeSec), limit: String(PAGE), currency: inQuote ? "token" : "usd", token: mintOf(market) });
-  const body = (await getJson(`${API}/networks/solana/pools/${poolOf(market).pool}/ohlcv/${period}?${q}`, delayMs)) as {
+  const body = (await getJson(`${API}/networks/solana/pools/${poolOf(market).pool}/ohlcv/${period}?${q}`, delayMs, background)) as {
     data?: { attributes?: { ohlcv_list?: [number, number, number, number, number, number][] } };
   };
   const rows = body.data?.attributes?.ohlcv_list ?? [];
@@ -160,6 +214,8 @@ export interface FetchOptions {
   delayMs?: number;
   /** Skip the disk cache. */
   noCache?: boolean;
+  /** Engine warm-up: waits behind calls a person is waiting for (backtests, search). */
+  background?: boolean;
   now?: number;
 }
 
@@ -180,7 +236,7 @@ async function rawCandles(market: string, tf: Timeframe, fromMs: number, opts: F
   const walk = async (beforeMs: number, stopMs: number) => {
     let before = Math.floor(beforeMs / 1000);
     for (;;) {
-      const rows = await page(market, tf, before, inQuote, delay);
+      const rows = await page(market, tf, before, inQuote, delay, opts.background);
       for (const b of rows) if (b.t <= lastClosed) byT.set(b.t, b);
       const oldest = rows[0]?.t;
       if (oldest === undefined || oldest <= stopMs || Math.floor(oldest / 1000) >= before) break;

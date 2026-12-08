@@ -9,7 +9,7 @@
 //   POST /v1/auth/verify       {message, signature} → {token}  7-day session (Authorization: Bearer <token>)
 //   GET  /v1/me                owner, agent key, strategies, live requests, on-chain wallet
 //   GET|POST|DELETE /v1/connections[/:id]   personal MCP keys (shown once), revoke
-//   GET  /v1/strategies/:id    strategy + trades;  POST /v1/strategies/:id/{pause,resume,end}
+//   GET  /v1/strategies/:id    strategy + trades;  PUT /v1/strategies/:id {spec} (edit);  POST /v1/strategies/:id/{pause,resume,end}
 //   POST /v1/requests/:strategyId/approve-tx   → unsigned tx (token allowance + on-chain agent grant) for the owner
 //   POST /v1/requests/:strategyId/confirm      {signature} → checks the grant on chain, then the strategy goes live
 //   POST /v1/requests/:strategyId/reject
@@ -235,7 +235,7 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
     const cors: Record<string, string> = publicPath
       ? PUBLIC_CORS
       : o.allowedOrigins.includes(origin)
-        ? { "access-control-allow-origin": origin, "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "GET, POST, DELETE, OPTIONS", "access-control-expose-headers": "www-authenticate", vary: "origin" }
+        ? { "access-control-allow-origin": origin, "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS", "access-control-expose-headers": "www-authenticate", vary: "origin" }
         : {};
     if (req.method === "OPTIONS") return void res.writeHead(204, cors).end();
     const ip = (req.headers["cf-connecting-ip"] as string | undefined) ?? req.socket.remoteAddress ?? "?";
@@ -398,6 +398,10 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         if (req.method === "POST" && parts[3] === "request-live") {
           const b = (await readJson(req)) as Record<string, unknown>;
           return send(res, 200, await toolRest("request_live_trading", { ...b, strategy_id: s.id }), cors);
+        }
+        if (req.method === "PUT" && !parts[3]) {
+          const b = (await readJson(req)) as { spec?: unknown };
+          return send(res, 200, { strategy: await toolRest("update_strategy", { strategy_id: s.id, spec: dropUniverse(b.spec) }) }, cors);
         }
         if (req.method === "GET") {
           const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "get_strategy")!, { strategy_id: s.id });
