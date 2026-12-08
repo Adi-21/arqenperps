@@ -371,16 +371,19 @@ export class Engine {
   private async warm(market: string, tf: Spec["timeframe"]) {
     const key = `${market}:${tf}`;
     if (this.candles.has(key) || this.warming.has(key)) return;
+    // Candles start from live prices right away (a strategy that needs few bars can trade now); real history is
+    // merged in front when its download finishes (slow on the free data API). Short history = no signal yet.
+    const c = new Candles(TF_MS[tf]);
+    this.candles.set(key, c);
     const p = (async () => {
-      const c = new Candles(TF_MS[tf]);
       try {
         const bars = await this.d.brain.history(market, tf, WARMUP_BARS);
-        const cutoff = Math.floor(Date.now() / TF_MS[tf]) * TF_MS[tf];
-        c.closed = bars.filter((b) => b.t < cutoff).slice(-WARMUP_BARS);
+        const first = c.closed[0]?.t ?? Math.floor(Date.now() / TF_MS[tf]) * TF_MS[tf];
+        c.closed = [...bars.filter((b) => b.t < first), ...c.closed].slice(-WARMUP_BARS * 2);
+        this.log({ e: "warmup_done", market, tf, bars: c.closed.length });
       } catch (e) {
         this.log({ e: "warmup_failed", market, tf, err: String(e) }); // indicators fill up from live prices instead
       }
-      this.candles.set(key, c);
     })().finally(() => this.warming.delete(key));
     this.warming.set(key, p);
     await p;

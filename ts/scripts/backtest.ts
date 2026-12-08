@@ -2,7 +2,8 @@
 //   npx tsx scripts/backtest.ts examples/sol-breakout-15m.json [--days 3] [--slippage-bps 5]
 import { readFile } from "node:fs/promises";
 import { backtest } from "../src/agents/backtest";
-import { fetchCandles, POOLS } from "../src/agents/candles";
+import { fetchCandles, poolOf } from "../src/agents/candles";
+import { ensurePricePool } from "../src/agents/tokens";
 import { describeSpec } from "../src/agents/english";
 import { parseSpec } from "../src/agents/spec";
 
@@ -28,7 +29,8 @@ if (!parsed.ok) {
 const spec = parsed.spec;
 console.log(describeSpec(spec).map((l) => `  • ${l}`).join("\n"));
 
-const pool = POOLS[spec.market];
+await ensurePricePool(spec.market);
+const pool = poolOf(spec.market);
 console.log(`\nPrice history: ${spec.market} ${spec.timeframe}, last ${days} day(s), ${pool.dex} pool ${pool.pool} (${pool.quote}-priced), via GeckoTerminal…`);
 const bars = await fetchCandles(spec.market, spec.timeframe, Date.now() - days * 86_400_000);
 if (bars.length < 2) {

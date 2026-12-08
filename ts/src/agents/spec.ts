@@ -13,6 +13,22 @@ export const marketSymbols = (): readonly Market[] => MARKETS;
 export const Market = z.enum(MARKETS, { errorMap: () => ({ message: `Market must be one of ${MARKETS.join(", ")}.` }) });
 export type Market = z.infer<typeof Market>;
 
+/** A Solana token address (base58 mint). */
+export const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+export const isArqenMarket = (m: string): m is Market => (MARKETS as readonly string[]).includes(m);
+/** What a strategy trades: an Arqen perps market (BTC, ETH, SOL, …) or any Solana token by its address (any DEX or
+ *  launchpad). Tokens backtest and practice on their own pool's prices; real money only on Arqen markets. An address
+ *  of a token Arqen lists becomes its market symbol. */
+export const MarketOrToken = z
+  .string({ required_error: "Market is required.", invalid_type_error: "Market must be text." })
+  .trim()
+  .transform((m) => (isArqenMarket(m.toUpperCase()) ? m.toUpperCase() : (TOKENS.find((t) => t.mint === m && isArqenMarket(t.symbol))?.symbol ?? m)))
+  .refine((m) => isArqenMarket(m) || MINT_RE.test(m), { message: `Market must be one of ${MARKETS.join(", ")}, or a Solana token address.` });
+
+/** Rules used for a token that is not an Arqen market (backtest and practice only): up to 3x, 0.1% fee each way. */
+export const TOKEN_PARAMS: MarketParams = { ...PRESETS.standard, maxProfitBps: 100_000 };
+export const paramsFor = (m: string): MarketParams => (isArqenMarket(m) ? MARKET_PARAMS[m] : TOKEN_PARAMS);
+
 export const Timeframe = z.enum(["1m", "5m", "15m", "1h"], { errorMap: () => ({ message: "Timeframe must be 1m, 5m, 15m or 1h." }) });
 export type Timeframe = z.infer<typeof Timeframe>;
 
@@ -59,7 +75,7 @@ export const PerpStrategySpecObject = z
   .object({
     version: z.literal(1).default(1),
     name: z.string({ required_error: "Give the strategy a name." }).trim().min(1, "Give the strategy a name.").max(60, "Name can be at most 60 characters."),
-    market: Market,
+    market: MarketOrToken,
     timeframe: Timeframe.default("15m"),
     direction: Direction.default("long"),
     signal: Signal,
@@ -102,10 +118,10 @@ export const liquidationDistancePct = (leverage: number, params: MarketParams) =
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /** Cross-field rules, shared by the schema and by checks against a market's live settings. */
-export function specProblems(s: z.infer<typeof PerpStrategySpecObject>, params: MarketParams = MARKET_PARAMS[s.market]): { path: (string | number)[]; message: string }[] {
+export function specProblems(s: z.infer<typeof PerpStrategySpecObject>, params: MarketParams = paramsFor(s.market)): { path: (string | number)[]; message: string }[] {
   const out: { path: (string | number)[]; message: string }[] = [];
   const maxLev = params.maxLeverageBps / 10_000;
-  if (s.entry.leverage > maxLev) out.push({ path: ["entry", "leverage"], message: `${s.market} allows at most ${maxLev}x leverage.` });
+  if (s.entry.leverage > maxLev) out.push({ path: ["entry", "leverage"], message: `${isArqenMarket(s.market) ? s.market : "This token"} allows at most ${maxLev}x leverage.` });
   if (s.entry.collateral_usd > s.risk.capital_usd)
     out.push({ path: ["entry", "collateral_usd"], message: `Collateral per trade ($${s.entry.collateral_usd}) is more than your capital ($${s.risk.capital_usd}).` });
   const liq = liquidationDistancePct(s.entry.leverage, params);

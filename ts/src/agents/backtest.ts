@@ -2,7 +2,7 @@
 // math): opening and closing fee on the position size, hourly borrow fee, profit cap, liquidation at
 // the maintenance margin with the liquidator's 1% reward. No look-ahead: a signal is read when a
 // candle closes and fills at the next candle's open; exits use only the candle the position is in.
-import { MARKET_PARAMS, TIMEFRAME_MS, type PerpStrategySpec } from "./spec";
+import { paramsFor, TIMEFRAME_MS, type PerpStrategySpec } from "./spec";
 import { barTicks, canEnter, entrySignal, exitCheck, advance, historyNeeded, utcDay, type Bar, type ExitKind, type PositionState, type Side } from "./signals";
 import type { MarketParams } from "../sdk";
 
@@ -81,7 +81,7 @@ function liquidationPrice(p: Open, params: MarketParams, t: number): number {
   return p.side === "long" ? Math.max((p.notional + maint + b - p.collateral) / p.size, 0) : (p.collateral + p.notional - maint - b) / p.size;
 }
 
-export function backtest(spec: PerpStrategySpec, bars: readonly Bar[], params: MarketParams = MARKET_PARAMS[spec.market], opts: BacktestOptions = {}): BacktestResult {
+export function backtest(spec: PerpStrategySpec, bars: readonly Bar[], params: MarketParams = paramsFor(spec.market), opts: BacktestOptions = {}): BacktestResult {
   const tf = TIMEFRAME_MS[spec.timeframe];
   const slip = (opts.slippageBps ?? spec.entry.max_slippage_bps) / 10_000;
   const feeRate = params.tradingFeeBps / 10_000;

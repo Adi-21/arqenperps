@@ -7,9 +7,24 @@ take profit at 8 %, never lose more than $20 a day"). The AI turns it into exact
 English, test them on real Solana market history, practice with fake money on live prices, and only then let the
 agent trade real money, inside limits **the Solana program enforces**, not our servers.
 
-> **App:** https://perps.arqen.trade/agents · Status: **Solana devnet** (BTC, ETH, SOL, BONK, WIF, JUP perps markets
-> with test USDC). Practice (paper money) and Live (on-chain) side by side.
+> **App:** https://perps.arqen.trade · Status: **Solana devnet** (BTC, ETH, SOL perps with test USDC for live trading;
+> any Solana token on any DEX or launchpad for backtest and practice). Practice (paper money) and Live (on-chain) side by side.
 
+## Any Solana token, any DEX or launchpad
+
+- **Search any token** by name, symbol or address and see every pool it trades in: Raydium, Orca, Meteora,
+  Pump.fun, PumpSwap, Raydium LaunchLab, Moonshot and more, grouped as launchpads and DEXes.
+- **Market scanner:** "New on launchpads", "Trending" and "Movers", live.
+- **Backtest without research:** pick a token and the agent reads the candles of its deepest pool. No pool
+  hunting, no data setup.
+- **Practice any token** on live prices from its own pools.
+- **Strategy catalog for Solana:** Launch Momentum, Careful Launch, Established Movers, Quick Scalper, Trend
+  Follower, Dip Buyer, SOL Breakout and BTC Trend (perps). Start one from the page in a few clicks (pick a strategy,
+  pick a token, tune, backtest, practice, go live) or ask your AI.
+- **Real money** runs on Arqen perps markets (SOL, BTC, ETH) inside the on-chain limits below. Real-money trading
+  of launchpad and DEX tokens comes next, with the same on-chain limits on swaps.
+
+Market data: GeckoTerminal.
 ---
 
 ## Why it's safe to let an AI trade for you

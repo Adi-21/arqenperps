@@ -8,6 +8,7 @@ import { gasLimitsFromEnv, GasSponsor, rpcGasChain, type GasLimits } from "./gas
 import type { AgentKeys } from "./keys";
 import { LiveAgent } from "./live";
 import { Markets } from "./markets";
+import { TokenMarkets } from "./token-markets";
 import { startServer } from "./server";
 import type { TxSigner } from "./signer";
 import { Store } from "./store";
@@ -41,11 +42,15 @@ export function boot(o: BootOptions) {
   const markets = new Markets(o.conn, o.collateralMint, o.symbols ?? ["BTC", "ETH", "SOL", "BONK", "WIF", "JUP", "PENGU", "FARTCOIN"]);
   const gas = new GasSponsor(o.sponsor, rpcGasChain(o.conn), o.store, o.gasLimits ?? gasLimitsFromEnv());
   const live = new LiveAgent(o.conn, gas, o.collateralMint, markets, o.faucetMint);
+  // The keeper and the backtests/warm-ups share the free market-data API (~30 calls/min): with the keeper in this
+  // process, it checks that source every 2 minutes (its other price sources stay at full speed).
+  if (o.keeper) process.env.GECKO_EVERY_MS ??= "120000";
   const keeper = o.keeper ? new Keeper(o.conn, o.keeper.signer, undefined, { heartbeatSecs: o.keeper.heartbeatSecs ?? 8, minMoveBps: o.keeper.minMoveBps ?? 10 }) : null;
+  const tokenMarkets = new TokenMarkets(o.store);
   const engine = new Engine({
     store: o.store,
     brain: makeBrain(),
-    markets: () => markets.snapshot(),
+    markets: async () => tokenMarkets.add(await markets.snapshot()), // + practice markets for any Solana token
     live,
     agentSigner: (w) => o.keys.signer(w),
     toPubkey: (s) => new PublicKey(s),

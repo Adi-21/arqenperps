@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Auth } from "./auth";
 import { LocalAgentKeys } from "./keys";
 import { startServer, type LiveChain } from "./server";
+import { setFetchForTests } from "./tokens";
 import { Store, type StrategyRow } from "./store";
 import type { AgentCore, ToolCtx } from "./tools";
 
@@ -127,4 +128,48 @@ test("another wallet can't see or touch my strategy", async () => {
   const s = store.d.strategies[0] as StrategyRow;
   assert.equal((await api(`/v1/strategies/${s.id}`, t2)).status, 400);
   assert.equal((await api(`/v1/strategies/${s.id}/pause`, t2, {})).status, 400);
+});
+
+test("public catalog, token search and scanner; the app's own build → backtest → save → practice buttons", async () => {
+  const WOOF = "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr";
+  const SOLM = "So11111111111111111111111111111111111111112";
+  setFetchForTests(async () => ({
+    data: [{ attributes: { address: "PoolRay1111111111111111111111111111111111111", base_token_price_usd: "0.5", reserve_in_usd: "900000", volume_usd: { h24: "5000" }, price_change_percentage: { h24: "3" }, pool_created_at: "2026-12-09T00:00:00Z" },
+      relationships: { base_token: { data: { id: `solana_${WOOF}` } }, quote_token: { data: { id: `solana_${SOLM}` } }, dex: { data: { id: "raydium" } } } }],
+    included: [{ id: `solana_${WOOF}`, type: "token", attributes: { symbol: "WOOF", name: "Woof" } }, { id: `solana_${SOLM}`, type: "token", attributes: { symbol: "SOL", name: "Wrapped SOL" } }],
+  }));
+  const p = await api("/v1/presets", null);
+  assert.equal(p.status, 200);
+  const presets = p.body.presets as Array<Record<string, unknown>>;
+  assert.ok(presets.length >= 6 && presets.every((x) => x.id && x.name && x.tagline && x.category && x.risk && x.spec && typeof x.needsToken === "boolean"));
+  const s = await api(`/v1/tokens/search?q=${WOOF}`, null);
+  assert.equal(s.status, 200);
+  const t = (s.body.tokens as Array<Record<string, unknown>>)[0]!;
+  assert.deepEqual([t.mint, t.symbol, t.arqenMarket, (t.pools as Array<Record<string, unknown>>)[0]!.dex, (t.pools as Array<Record<string, unknown>>)[0]!.dexKind], [WOOF, "WOOF", null, "Raydium", "dex"]);
+  const sc = await api("/v1/scanner?list=new&venue=dexes", null);
+  assert.equal(sc.status, 200);
+  assert.equal((sc.body.tokens as Array<Record<string, unknown>>)[0]!.symbol, "WOOF");
+  assert.equal((await api("/v1/scanner?list=hot", null)).status, 400);
+
+  assert.equal((await api("/v1/backtest", null, { spec: SPEC })).status, 401);
+  const bt = await api("/v1/backtest", token, { spec: SPEC, days: 3 });
+  assert.equal(bt.status, 200);
+  assert.equal(bt.body.pnlUsd, 1.5);
+  assert.equal((await api("/v1/backtest", token, { spec: {} })).status, 400);
+  assert.equal((await api("/v1/backtest", token, { spec: SPEC, days: 90 })).status, 200); // clamped to 30
+  assert.equal((await api("/v1/backtest", token, { spec: SPEC })).status, 200); // default 7
+  const created = await api("/v1/strategies", token, { spec: { ...SPEC, name: "Woof try", market: WOOF, direction: "long", entry: { collateral_usd: 10, leverage: 1 } } });
+  assert.equal(created.status, 200);
+  const id = (created.body.strategy as { id: string }).id;
+  assert.equal(((await api("/v1/strategies", token)).body.strategies as unknown[]).length > 0, true);
+  const pr = await api(`/v1/strategies/${id}/practice`, token, {});
+  assert.equal(pr.status, 200);
+  assert.equal((pr.body.strategy as { status: string }).status, "running");
+  const lr = await api(`/v1/strategies/${id}/request-live`, token, { per_trade_usd: 10, per_day_usd: 20, budget_usd: 50, days: 1 });
+  assert.equal(lr.status, 400);
+  assert.equal(lr.body.error, "Real-money trading for this token isn't open yet. Practice and backtest work.");
+  const sol = await api("/v1/strategies", token, { spec: { ...SPEC, name: "SOL try" } });
+  const ok = await api(`/v1/strategies/${(sol.body.strategy as { id: string }).id}/request-live`, token, { per_trade_usd: 10, per_day_usd: 20, budget_usd: 50, days: 1 });
+  assert.equal(ok.status, 200);
+  assert.equal((ok.body.request as { status: string }).status, "pending");
 });

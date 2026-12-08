@@ -6,7 +6,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { TOKENS } from "../arqen-markets";
-import { TIMEFRAME_MS, type Market, type Timeframe } from "./spec";
+import { isArqenMarket, TIMEFRAME_MS, type Market, type Timeframe } from "./spec";
+import { knownToken } from "./token-registry";
 import type { Bar } from "./signals";
 
 export interface PoolChoice {
@@ -45,7 +46,16 @@ const HEADERS: Record<string, string> = { accept: "application/json", ...(KEY ? 
 const CACHE_DIR = process.env.CANDLE_CACHE_DIR ? process.env.CANDLE_CACHE_DIR.replace(/\/?$/, "/") : fileURLToPath(new URL("../../.cache/candles/", import.meta.url));
 const PAGE = 1000;
 
-export const mintOf = (m: Market) => TOKENS.find((t) => t.symbol === m)!.mint;
+/** Arqen market symbol → its token mint; any other value is already a Solana token address. */
+export const mintOf = (m: string) => (isArqenMarket(m) ? TOKENS.find((t) => t.symbol === m)!.mint : m);
+
+/** The pool a market's (or any looked-up token's) candles come from. Tokens get theirs from tokens.ts (ensurePricePool). */
+export function poolOf(m: string): PoolChoice {
+  if (isArqenMarket(m)) return POOLS[m];
+  const p = knownToken(m)?.pricePool;
+  if (!p) throw new Error(`No price pool chosen yet for token ${m}.`);
+  return { pool: p.address, dex: p.dex, quote: p.quoteKind, liquidityUsd: p.liquidityUsd, volume24hUsd: p.volume24hUsd };
+}
 
 // ---------- pure helpers ----------
 
@@ -98,7 +108,8 @@ export function convertToUsd(tokenInSol: readonly Bar[], solUsd: readonly Bar[])
 let nextCallAt = 0;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function getJson(url: string, delayMs: number): Promise<unknown> {
+/** One paced queue for every call to the market-data API (candles, token search, scanner). */
+export async function getJson(url: string, delayMs = 2_100): Promise<unknown> {
   for (let attempt = 0; attempt < 6; attempt++) {
     const wait = nextCallAt - Date.now();
     if (wait > 0) await sleep(wait);
@@ -117,10 +128,10 @@ async function getJson(url: string, delayMs: number): Promise<unknown> {
 const TF_PATH: Record<Timeframe, [string, number]> = { "1m": ["minute", 1], "5m": ["minute", 5], "15m": ["minute", 15], "1h": ["hour", 1] };
 
 /** One page of candles ending before `beforeSec`, oldest first, priced in USD or in the pool's quote token. */
-async function page(market: Market, tf: Timeframe, beforeSec: number, inQuote: boolean, delayMs: number): Promise<Bar[]> {
+async function page(market: string, tf: Timeframe, beforeSec: number, inQuote: boolean, delayMs: number): Promise<Bar[]> {
   const [period, agg] = TF_PATH[tf];
   const q = new URLSearchParams({ aggregate: String(agg), before_timestamp: String(beforeSec), limit: String(PAGE), currency: inQuote ? "token" : "usd", token: mintOf(market) });
-  const body = (await getJson(`${API}/networks/solana/pools/${POOLS[market].pool}/ohlcv/${period}?${q}`, delayMs)) as {
+  const body = (await getJson(`${API}/networks/solana/pools/${poolOf(market).pool}/ohlcv/${period}?${q}`, delayMs)) as {
     data?: { attributes?: { ohlcv_list?: [number, number, number, number, number, number][] } };
   };
   const rows = body.data?.attributes?.ohlcv_list ?? [];
@@ -140,12 +151,13 @@ export interface FetchOptions {
 }
 
 /** Closed candles of the pool's own pricing (USD for USDC pools, SOL for SOL pools) covering [fromMs, now). */
-async function rawCandles(market: Market, tf: Timeframe, fromMs: number, opts: FetchOptions): Promise<Bar[]> {
+async function rawCandles(market: string, tf: Timeframe, fromMs: number, opts: FetchOptions): Promise<Bar[]> {
   const tfMs = TIMEFRAME_MS[tf];
   const now = opts.now ?? Date.now();
   const lastClosed = Math.floor(now / tfMs) * tfMs - tfMs; // open time of the newest finished candle
-  const inQuote = POOLS[market].quote === "SOL";
-  const file = `${CACHE_DIR}${market}-${POOLS[market].pool}-${tf}-${inQuote ? "sol" : "usd"}.json`;
+  const pool = poolOf(market);
+  const inQuote = pool.quote === "SOL";
+  const file = `${CACHE_DIR}${market}-${pool.pool}-${tf}-${inQuote ? "sol" : "usd"}.json`;
   let cached: Bar[] = [];
   if (!opts.noCache) cached = await readFile(file, "utf8").then((s) => JSON.parse(s) as Bar[], () => []);
 
@@ -178,16 +190,16 @@ async function rawCandles(market: Market, tf: Timeframe, fromMs: number, opts: F
 }
 
 /** Closed USD candles for a market from `fromMs` (aligned to the timeframe) to the newest finished candle. */
-export async function fetchCandles(market: Market, tf: Timeframe, fromMs: number, opts: FetchOptions = {}): Promise<Bar[]> {
+export async function fetchCandles(market: string, tf: Timeframe, fromMs: number, opts: FetchOptions = {}): Promise<Bar[]> {
   const tfMs = TIMEFRAME_MS[tf];
   const from = Math.floor(fromMs / tfMs) * tfMs;
   const bars = await rawCandles(market, tf, from, opts);
-  if (POOLS[market].quote === "USDC") return bars;
+  if (poolOf(market).quote === "USDC") return bars;
   return convertToUsd(bars, await rawCandles("SOL", tf, from, opts));
 }
 
 /** The last `count` finished candles, newest last (indicator warm-up for practice and live). */
-export async function history(market: Market, tf: Timeframe, count: number, opts: FetchOptions = {}): Promise<Bar[]> {
+export async function history(market: string, tf: Timeframe, count: number, opts: FetchOptions = {}): Promise<Bar[]> {
   const tfMs = TIMEFRAME_MS[tf];
   const now = opts.now ?? Date.now();
   const bars = await fetchCandles(market, tf, Math.floor(now / tfMs) * tfMs - (count + 1) * tfMs, { ...opts, now });
@@ -195,7 +207,7 @@ export async function history(market: Market, tf: Timeframe, count: number, opts
 }
 
 /** Current USD price of a market's token. */
-export async function lastPrice(market: Market, opts: Pick<FetchOptions, "delayMs"> = {}): Promise<number> {
+export async function lastPrice(market: string, opts: Pick<FetchOptions, "delayMs"> = {}): Promise<number> {
   const mint = mintOf(market);
   const body = (await getJson(`${API}/simple/networks/solana/token_price/${mint}`, opts.delayMs ?? 2_100)) as {
     data?: { attributes?: { token_prices?: Record<string, string> } };
@@ -206,3 +218,4 @@ export async function lastPrice(market: Market, opts: Pick<FetchOptions, "delayM
 }
 
 export { marketSymbols } from "./spec";
+export { API as MARKET_DATA_API };

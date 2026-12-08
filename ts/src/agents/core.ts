@@ -4,13 +4,15 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { MarketParams } from "../sdk";
 import { backtest as runBacktest } from "./backtest";
-import { fetchCandles, history } from "./candles";
+import { fetchCandles, history, poolOf } from "./candles";
 import type { Brain, Engine, MarketState } from "./engine";
-import { describeSpec } from "./english";
+import { describeSpec, marketLabel } from "./english";
 import type { LiveAgent } from "./live";
 import { Markets } from "./markets";
+import { ensurePricePool } from "./tokens";
+import { CATALOG } from "./catalog";
 import { canEnter, entrySignal, exitCheck, historyNeeded } from "./signals";
-import { liquidationDistancePct, MARKET_PARAMS, parseSpec, TIMEFRAME_MS, type Market, type PerpStrategySpec, type Timeframe } from "./spec";
+import { isArqenMarket, liquidationDistancePct, paramsFor, parseSpec, TIMEFRAME_MS, type PerpStrategySpec, type Timeframe } from "./spec";
 import { UserError } from "./store";
 import type { AgentCore } from "./tools";
 
@@ -23,7 +25,10 @@ export function makeBrain(): Brain {
     entrySignal: (spec, bars) => entrySignal(spec as PerpStrategySpec, bars),
     exitCheck: (spec, pos, price, nowMs) => exitCheck(spec as PerpStrategySpec, pos, price, nowMs),
     canEnter: (spec, st, nowMs) => canEnter(spec as PerpStrategySpec, { dayPnlUsd: st.dayPnlUsd, lastLossAt: st.lastLossAt ?? null }, nowMs),
-    history: (market, tf, bars) => history(market as Market, tf as Timeframe, bars),
+    history: async (market, tf, bars) => {
+      await ensurePricePool(market);
+      return history(market, tf as Timeframe, bars);
+    },
   };
 }
 
@@ -60,8 +65,14 @@ export function warningsFor(s: PerpStrategySpec, params: MarketParams): string[]
   return out;
 }
 
+function poolNote(market: string): string {
+  const p = poolOf(market);
+  return `Real on-chain trades from the ${p.dex} pool ${p.pool} (${p.quote}-priced${p.quote === "SOL" ? ", turned into USD" : ""}), replayed with ${isArqenMarket(market) ? "this market's" : "Arqen's token"} fees, borrow, profit cap and liquidation rules.`;
+}
+
 export function makeCore(d: { markets: Markets; live: LiveAgent; engine: Engine }): AgentCore {
-  const presets = loadPresets();
+  // the Solana catalog first (the app shows the same list), then the extra examples on disk
+  const presets = [...CATALOG.map(({ name, ...c }) => ({ ...c, title: name, name })), ...loadPresets().filter((e) => !CATALOG.some((c) => c.id === e.id))];
   let backtestQueue: Promise<unknown> = Promise.resolve(); // one history download at a time (public data API limits)
   const inflight = new Map<string, Promise<Awaited<ReturnType<typeof fetchCandles>>>>();
 
@@ -78,15 +89,16 @@ export function makeCore(d: { markets: Markets; live: LiveAgent; engine: Engine 
     },
     describe(spec) {
       const s = spec as PerpStrategySpec;
-      return describeSpec(s, paramsOf(d.engine.last, s.market) ?? MARKET_PARAMS[s.market]);
+      return describeSpec(s, paramsOf(d.engine.last, s.market) ?? paramsFor(s.market));
     },
     warnings(spec) {
       const s = spec as PerpStrategySpec;
-      return warningsFor(s, paramsOf(d.engine.last, s.market) ?? MARKET_PARAMS[s.market]);
+      return warningsFor(s, paramsOf(d.engine.last, s.market) ?? paramsFor(s.market));
     },
     presets: () => presets,
     async backtest(spec, days) {
       const s = spec as PerpStrategySpec;
+      await ensurePricePool(s.market); // any Solana token: its deepest USDC/SOL pool on any DEX or launchpad
       const tfMs = TIMEFRAME_MS[s.timeframe];
       const maxDays = s.timeframe === "1m" ? 7 : 30;
       const useDays = Math.min(days, maxDays);
@@ -104,11 +116,11 @@ export function makeCore(d: { markets: Markets; live: LiveAgent; engine: Engine 
       }
       // AI tools give up after ~60 s: answer within 45 s; the download keeps going and is cached for the retry
       const all = await Promise.race([p, new Promise<null>((res) => setTimeout(() => res(null), 45_000))]);
-      if (!all) throw new UserError(`Still downloading ${useDays} days of ${s.market} market history. Ask again in a minute; the test will be instant then.`);
+      if (!all) throw new UserError(`Still downloading ${useDays} day${useDays === 1 ? "" : "s"} of ${marketLabel(s.market)} market history. Ask again in a minute; the test will be instant then.`);
       const bars = all.slice(-(useDays * Math.round(DAY_MS / tfMs) + historyNeeded(s)));
       if (bars.length < historyNeeded(s) + 10) throw new UserError("Not enough market history for this test yet. Try fewer days or a shorter signal.");
       const startAt = Math.floor((Date.now() - useDays * DAY_MS) / tfMs) * tfMs;
-      const r = runBacktest(s, bars, paramsOf(d.engine.last, s.market) ?? MARKET_PARAMS[s.market], { startAt });
+      const r = runBacktest(s, bars, paramsOf(d.engine.last, s.market) ?? paramsFor(s.market), { startAt });
       const step = Math.max(1, Math.ceil(r.equity.length / EQUITY_POINTS));
       return {
         days: useDays,
@@ -130,12 +142,12 @@ export function makeCore(d: { markets: Markets; live: LiveAgent; engine: Engine 
           pnlUsd: +t.pnlUsd.toFixed(2), returnPct: +t.returnPct.toFixed(2), exitKind: t.exit, why: `${t.entryReason} → ${t.exitReason}`,
         })),
         equity: r.equity.filter((_, i) => i % step === 0 || i === r.equity.length - 1).map((e) => ({ t: new Date(e.t).toISOString(), equity: +e.equity.toFixed(2) })),
-        dataSource: "Real Solana DEX pool candles (on-chain trades), replayed with this market's fees, borrow, profit cap and liquidation rules.",
+        dataSource: poolNote(s.market),
       };
     },
     async markets() {
       const snap = d.engine.last.size ? d.engine.last : await d.markets.snapshot();
-      return [...snap.values()].map(Markets.describe);
+      return [...snap.values()].filter((m) => isArqenMarket(m.symbol)).map(Markets.describe); // practice-only token markets aren't listed
     },
     wallet: (owner, agent) => d.live.walletView(owner, agent),
   };

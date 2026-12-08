@@ -11,6 +11,8 @@
 //   POST /v1/requests/:strategyId/reject
 //   POST /v1/faucet (devnet test USDC), GET /v1/revoke-tx + POST /v1/revoke (turn the agent off on chain)
 //   GET  /v1/activity, GET /health
+//   public: GET /v1/presets, GET /v1/tokens/search?q=, GET /v1/scanner?list=new|trending|movers&venue=all|launchpads|dexes
+//   POST /v1/backtest {spec, days?}, POST /v1/strategies {spec}, GET /v1/strategies, POST /v1/strategies/:id/{practice,request-live}
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -18,6 +20,8 @@ import type { Auth } from "./auth";
 import type { AgentKeys } from "./keys";
 import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
 import { runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
+import { CATALOG } from "./catalog";
+import { scanner, searchToken, type ScanList, type ScanVenue } from "./tokens";
 
 export interface LiveChain {
   /** Unsigned tx (base64) the owner signs: token allowance for `budget` + the agent grant with these caps. */
@@ -49,7 +53,7 @@ export interface ServerOpts {
 export const INSTRUCTIONS = `Arqen Agents runs AI trading agents on Arqen perps (Solana). The user's own wallet holds the money; a deterministic engine trades the rules you set; limits the user signs on chain cap what the agent can ever do. Gas is paid by Arqen.
 
 How to help the user:
-1. Understand their idea. Look at list_markets and list_presets for the exact strategy format.
+1. Understand their idea. Look at list_markets and list_presets for the exact strategy format. Any Solana token works for backtests and practice: find it with search_token or scan_tokens (DEXes and launchpads) and use its address as the market; real money runs on Arqen markets.
 2. Build a spec and call preview_strategy. Show the user the plain-English rules it returns (those lines are exactly what the engine does) and any warnings. Ask before changing their numbers.
 3. Test it with test_strategy: it replays the strategy on real Solana market history with real fees, borrow and liquidation rules.
 4. create_strategy saves it; start_paper_trading runs it with practice money on live prices.
@@ -144,6 +148,18 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
       const wallet = auth.session((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
       // signed-in pages refresh every 2 s: limit per wallet; anonymous calls (sign-in) per IP
       if (!(wallet ? limiter.ok(`w:${wallet}`, 400) : limiter.ok(`ip:${ip}`, 60))) return send(res, 429, { error: "Too many requests; slow down." }, cors);
+      // public: the strategy catalog, token search and the scanner (no account needed to look around)
+      if (url.pathname === "/v1/presets" && req.method === "GET") {
+        return send(res, 200, { presets: CATALOG.map(({ id, name, tagline, description, category, risk, needsToken, spec }) => ({ id, name, tagline, description, category, risk, needsToken, spec })) }, cors);
+      }
+      if (url.pathname === "/v1/tokens/search" && req.method === "GET") {
+        return send(res, 200, { tokens: await searchToken(url.searchParams.get("q") ?? "") }, cors);
+      }
+      if (url.pathname === "/v1/scanner" && req.method === "GET") {
+        const list = (url.searchParams.get("list") ?? "trending") as ScanList;
+        const venue = (url.searchParams.get("venue") ?? "all") as ScanVenue;
+        return send(res, 200, { tokens: await scanner(list, venue) }, cors);
+      }
       if (url.pathname === "/v1/auth/challenge" && req.method === "POST") {
         const b = (await readJson(req)) as { wallet?: string };
         return send(res, 200, auth.challenge(String(b.wallet ?? "")), cors);
@@ -198,8 +214,31 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
           return send(res, 200, { ok: true }, cors);
         }
       }
+      // the app's own buttons run the same tools the AI uses (same checks, same activity log, source "Arqen app")
+      const toolRest = async (name: string, args: unknown) => {
+        const out = await runTool(ctx, who, TOOLS.find((t) => t.name === name)!, args);
+        if (out.isError) throw new UserError(out.summary);
+        return out.data ?? {};
+      };
+      if (url.pathname === "/v1/backtest" && req.method === "POST") {
+        const b = (await readJson(req)) as { spec?: unknown; days?: number };
+        const days = Number.isFinite(Number(b.days)) ? Math.min(30, Math.max(1, Math.round(Number(b.days)))) : 7; // default 7, clamped 1–30
+        return send(res, 200, await toolRest("test_strategy", { spec: b.spec, days }), cors);
+      }
+      if (url.pathname === "/v1/strategies" && req.method === "POST") {
+        const b = (await readJson(req)) as { spec?: unknown };
+        return send(res, 200, { strategy: await toolRest("create_strategy", { spec: b.spec }) }, cors);
+      }
+      if (url.pathname === "/v1/strategies" && req.method === "GET") {
+        return send(res, 200, await toolRest("list_strategies", {}), cors);
+      }
       if (parts[1] === "strategies" && parts[2]) {
         const s = store.strategy(wallet, parts[2]);
+        if (req.method === "POST" && parts[3] === "practice") return send(res, 200, { strategy: await toolRest("start_paper_trading", { strategy_id: s.id }) }, cors);
+        if (req.method === "POST" && parts[3] === "request-live") {
+          const b = (await readJson(req)) as Record<string, unknown>;
+          return send(res, 200, await toolRest("request_live_trading", { ...b, strategy_id: s.id }), cors);
+        }
         if (req.method === "GET") {
           const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "get_strategy")!, { strategy_id: s.id });
           return send(res, 200, out.data ?? {}, cors);

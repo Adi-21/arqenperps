@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { liquidationDistancePct, MARKET_PARAMS, marketSymbols, parseSpec } from "./spec";
+import { liquidationDistancePct, MARKET_PARAMS, paramsFor, isArqenMarket, marketSymbols, parseSpec } from "./spec";
 import { BASE, merge, spec } from "./fixtures.test-util";
 
 const errorsOf = (patch: Record<string, unknown>) => {
@@ -38,7 +38,18 @@ test("every Arqen token is a market; leverage cap follows its preset", () => {
   assert.equal(MARKET_PARAMS.BONK.maxLeverageBps, 30_000);
   assert.ok(spec({ market: "WIF", entry: { leverage: 3 } }));
   refuses({ market: "BONK", entry: { leverage: 4 } }, /^BONK allows at most 3x leverage\.$/);
-  refuses({ market: "DOGE" }, /^Market must be one of BTC, ETH, SOL, BONK, WIF, JUP, PENGU, FARTCOIN\.$/);
+  refuses({ market: "DOGE" }, /^Market must be one of BTC, ETH, SOL, BONK, WIF, JUP, PENGU, FARTCOIN, or a Solana token address\.$/);
+});
+
+test("any Solana token by address: backtest/practice rules (up to 3x); Arqen token addresses become their market", () => {
+  const mint = "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr";
+  const s = spec({ market: mint, entry: { leverage: 2 } });
+  assert.equal(s.market, mint);
+  refuses({ market: mint, entry: { leverage: 4 } }, /^This token allows at most 3x leverage\.$/);
+  assert.equal(spec({ market: "So11111111111111111111111111111111111111112" }).market, "SOL");
+  assert.equal(spec({ market: "sol" }).market, "SOL");
+  assert.equal(paramsFor(mint).maxLeverageBps, 30_000);
+  assert.ok(isArqenMarket("SOL") && !isArqenMarket(mint));
 });
 
 test("refusals, in plain words", () => {

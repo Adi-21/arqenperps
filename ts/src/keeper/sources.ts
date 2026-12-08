@@ -150,19 +150,20 @@ export function consensus(pools: PoolQuote[], jupiter?: { price: bigint; liquidi
 // CoinGecko's public on-chain API allows ~30 calls/min: refresh each token's pools at most every
 // GECKO_EVERY_MS and reuse the last answer in between (it's one of several sources, not the only one).
 const geckoCache = new Map<string, { at: number; pools: PoolQuote[] }>();
-const GECKO_EVERY_MS = Number(process.env.GECKO_EVERY_MS ?? 20_000);
+const geckoEveryMs = () => Number(process.env.GECKO_EVERY_MS ?? 20_000); // read per call: a host process may set it
 const GECKO_MAX_AGE_MS = 60_000;
+const geckoMaxAgeMs = () => Math.max(GECKO_MAX_AGE_MS, 2 * geckoEveryMs());
 
 async function geckoCached(mint: string): Promise<PoolQuote[]> {
   const c = geckoCache.get(mint);
   const now = Date.now();
-  if (c && now - c.at < GECKO_EVERY_MS) return c.pools;
+  if (c && now - c.at < geckoEveryMs()) return c.pools;
   try {
     const pools = await geckoterminalPools(mint);
     geckoCache.set(mint, { at: now, pools });
     return pools;
   } catch {
-    return c && now - c.at < GECKO_MAX_AGE_MS ? c.pools : [];
+    return c && now - c.at < geckoMaxAgeMs() ? c.pools : [];
   }
 }
 

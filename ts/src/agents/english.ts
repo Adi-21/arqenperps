@@ -1,5 +1,6 @@
 // The owner approves THIS text, never an AI's paraphrase: a fixed rendering of the spec with every number in it.
-import { liquidationDistancePct, MARKET_PARAMS, type PerpStrategySpec } from "./spec";
+import { isArqenMarket, liquidationDistancePct, paramsFor, type PerpStrategySpec } from "./spec";
+import { knownToken, shortMint } from "./token-registry";
 import type { MarketParams } from "../sdk";
 
 const n = (v: number) => v.toLocaleString("en-US", { maximumFractionDigits: 2 });
@@ -43,13 +44,22 @@ function entryLines(s: PerpStrategySpec): string[] {
 }
 
 /** Plain-English bullet lines describing exactly what the agent will do. */
-export function describeSpec(s: PerpStrategySpec, params: MarketParams = MARKET_PARAMS[s.market]): string[] {
+/** "BONK" for an Arqen market; "WOOF (token 7xKX…AsU)" for any other Solana token. */
+export function marketLabel(m: string): string {
+  if (isArqenMarket(m)) return m;
+  const t = knownToken(m);
+  return t ? `${t.symbol} (token ${shortMint(m)})` : `token ${shortMint(m)}`;
+}
+
+export function describeSpec(s: PerpStrategySpec, params: MarketParams = paramsFor(s.market)): string[] {
   const lev = s.entry.leverage;
   const size = s.entry.collateral_usd * lev;
   const liq = liquidationDistancePct(lev, params);
   const x = s.exits;
   const lines: string[] = [
-    `Strategy "${s.name}": trades the ${s.market} perpetual market on Arqen (Solana), settled in USDC.`,
+    isArqenMarket(s.market)
+      ? `Strategy "${s.name}": trades the ${s.market} perpetual market on Arqen (Solana), settled in USDC.`
+      : `Strategy "${s.name}": trades ${marketLabel(s.market)} on Solana${knownToken(s.market)?.pricePool ? ` using prices from its ${knownToken(s.market)!.pricePool!.dex} pool` : ""}, in USDC. Backtest and practice only for now (real money runs on Arqen markets).`,
     `Checks the chart when each ${TF[s.timeframe]} candle closes (${s.timeframe}).`,
     ...entryLines(s),
   ];
@@ -60,7 +70,7 @@ export function describeSpec(s: PerpStrategySpec, params: MarketParams = MARKET_
     );
   }
   lines.push(
-    `Each trade puts up ${usd(s.entry.collateral_usd)} at ${n(lev)}x leverage, so it controls ${usd(size)} of ${s.market}.`,
+    `Each trade puts up ${usd(s.entry.collateral_usd)} at ${n(lev)}x leverage, so it controls ${usd(size)} of ${marketLabel(s.market)}.`,
     `Will not accept a fill more than ${pct(s.entry.max_slippage_bps / 100)} worse than the expected price.`,
     `Stop-loss: closes the trade if the price moves ${pct(x.stop_loss_pct)} against it (a loss of about ${pct(x.stop_loss_pct * lev)} of the ${usd(s.entry.collateral_usd)}, ${usd((s.entry.collateral_usd * x.stop_loss_pct * lev) / 100)}, before fees).`,
     `Liquidation would only come after a ${pct(liq)} move against the trade, so the stop-loss acts first.`,
@@ -71,7 +81,7 @@ export function describeSpec(s: PerpStrategySpec, params: MarketParams = MARKET_
     lines.push(`Trailing stop: closes the trade if the price gives back ${pct(x.trailing_stop_pct)} from its best level since the trade opened.`);
   if (x.max_hold_minutes !== undefined) lines.push(`Closes any trade still open after ${duration(x.max_hold_minutes)}.`);
   lines.push(
-    `Capital: ${usd(s.risk.capital_usd)}. At most ${s.risk.max_open_positions} open trade in ${s.market} at a time.`,
+    `Capital: ${usd(s.risk.capital_usd)}. At most ${s.risk.max_open_positions} open trade in ${marketLabel(s.market)} at a time.`,
     `Stops opening new trades for the rest of the day (UTC) once that day's losses reach ${usd(s.risk.daily_loss_limit_usd)}.`,
   );
   if (s.risk.cooldown_minutes > 0) lines.push(`Waits ${duration(s.risk.cooldown_minutes)} after a losing trade before opening another.`);

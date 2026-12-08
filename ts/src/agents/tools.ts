@@ -5,13 +5,15 @@
 import { z, type ZodRawShape } from "zod";
 import { createHash } from "node:crypto";
 import { newId, UserError, type LiveRequest, type Scope, type Store, type StrategyRow } from "./store";
+import { isArqenMarket } from "./spec";
+import { scanner, searchToken } from "./tokens";
 
 /** What the tools need from the strategy code (spec, plain English, backtest) and the chain. */
 export interface AgentCore {
   parseSpec(spec: unknown): { ok: true; spec: Record<string, unknown> & { name: string; market: string } } | { ok: false; errors: string[] };
   describe(spec: unknown): string[];
   warnings(spec: unknown): string[];
-  presets(): Array<{ id: string; title: string; spec: unknown }>;
+  presets(): Array<{ id: string; title: string; spec: unknown } & Record<string, unknown>>;
   backtest(spec: unknown, days: number): Promise<Record<string, unknown> & { trades: unknown[] }>;
   markets(): Promise<Array<Record<string, unknown>>>;
   wallet(owner: string, agent: string | null): Promise<Record<string, unknown>>;
@@ -77,8 +79,30 @@ export const TOOLS: Tool[] = [
     },
   }),
   tool({
+    name: "search_token", title: "Find a token", scope: "read", readOnly: true,
+    input: { query: z.string().min(1).max(64).describe("A Solana token address, or a name/symbol like BONK") },
+    description: "Finds any Solana token and every pool it trades in (Raydium, Orca, Meteora, Pump.fun, PumpSwap, LaunchLab, ...) with price, liquidity and 24 h volume. Use its address as the strategy's market to backtest or practice it.",
+    async run(_ctx, _who, a) {
+      const tokens = await searchToken(a.query);
+      const line = (t: (typeof tokens)[number]) => `${t.symbol} ${t.mint}: $${t.priceUsd ?? "?"}, liquidity $${t.liquidityUsd}, ${t.pools.length} pools (${[...new Set(t.pools.map((p) => p.dex))].join(", ")})${t.arqenMarket ? ", real money on Arqen" : ""}`;
+      return { summary: tokens.length ? tokens.slice(0, 5).map(line).join("; ") : "No Solana token found.", data: { tokens } };
+    },
+  }),
+  tool({
+    name: "scan_tokens", title: "Token scanner", scope: "read", readOnly: true,
+    input: {
+      list: z.enum(["new", "trending", "movers"]).default("trending").describe("new = just launched pools, trending = most active now, movers = biggest 24 h moves with $50k+ liquidity"),
+      venue: z.enum(["all", "launchpads", "dexes"]).default("all").describe("launchpads = Pump.fun, LaunchLab, Meteora DBC, ...; dexes = Raydium, Orca, Meteora, PumpSwap, ..."),
+    },
+    description: "Lists new, trending or moving Solana tokens across DEXes and launchpads, with venue, age, liquidity and volume. Pick one, then backtest a strategy on its address.",
+    async run(_ctx, _who, a) {
+      const tokens = await scanner(a.list, a.venue);
+      return { summary: `${tokens.length} tokens (${a.list}, ${a.venue}).`, data: { tokens } };
+    },
+  }),
+  tool({
     name: "list_presets", title: "Strategy examples", scope: "read", readOnly: true, input: {},
-    description: "Working example strategies in the exact spec format. Start from one of these.",
+    description: "Ready-made Solana strategies (launchpad, DEX and perps) in the exact spec format. Start from one of these; token strategies take the token address you pick with search_token or scan_tokens.",
     async run(ctx) {
       const presets = ctx.core.presets();
       return { summary: `${presets.length} examples.`, data: { presets } };
@@ -167,7 +191,7 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "start_paper_trading", title: "Start practice", scope: "paper", input: IdArg,
-    description: "Runs the strategy with practice money on live Arqen prices, real fees and real rules. No real money.",
+    description: "Runs the strategy with practice money on live prices (Arqen markets, or any Solana token from its own DEX or launchpad pools), real fees and real rules. No real money.",
     async run(ctx, who, a) {
       const s = ctx.store.strategy(who.wallet, a.strategy_id);
       if (s.mode === "live") throw new UserError("This strategy trades real money; resume it from the Arqen app.");
@@ -198,6 +222,7 @@ export const TOOLS: Tool[] = [
     description: "Files a request to trade real money with these limits. It does NOT start live trading: the owner reviews the exact rules and signs the limits on chain in the Arqen app. Never say live trading started unless get_strategy shows mode live.",
     async run(ctx, who, a) {
       const s = ctx.store.strategy(who.wallet, a.strategy_id);
+      if (!isArqenMarket(String((s.spec as { market?: string }).market))) throw new UserError("Real-money trading for this token isn't open yet. Practice and backtest work.");
       const lev = Number((s.spec as { entry?: { leverage?: number } }).entry?.leverage ?? 1);
       if (a.per_trade_usd > a.per_day_usd || a.per_day_usd > a.budget_usd) throw new UserError("Limits must be per trade ≤ per day ≤ budget.");
       const req: LiveRequest = {
