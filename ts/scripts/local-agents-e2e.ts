@@ -20,6 +20,7 @@ import { ata, fetchAgentGrant, fetchOne, ix, pda, plainError, type Position } fr
 import { Auth } from "../src/agents/auth";
 import { LocalAgentKeys } from "../src/agents/keys";
 import { keypairSigner, sendSigned } from "../src/agents/signer";
+import { gasLimitsFromEnv, GasSponsor, rpcGasChain } from "../src/agents/gas";
 import { Engine, type Brain } from "../src/agents/engine";
 import { LiveAgent } from "../src/agents/live";
 import { Markets } from "../src/agents/markets";
@@ -86,7 +87,8 @@ async function main() {
   const auth = new Auth(store, randomBytes(32), "localhost");
   const agentKeys = new LocalAgentKeys(store, randomBytes(32));
   const markets = new Markets(conn, USDC, ["SOL"]);
-  const live = new LiveAgent(conn, keypairSigner(sponsor), USDC, markets);
+  const gas = new GasSponsor(keypairSigner(sponsor), rpcGasChain(conn), store, { ...gasLimitsFromEnv({}), opensPerOwnerPerDay: 2 });
+  const live = new LiveAgent(conn, gas, USDC, markets);
   const engine = new Engine({ store, brain: BRAIN as Brain, markets: () => markets.snapshot(), live, agentSigner: (w) => agentKeys.signer(w), toPubkey: (s) => new PublicKey(s), tickMs: 1000, log: () => {} });
   const core: AgentCore = { ...CORE, markets: async () => [...(await markets.snapshot()).values()].map(Markets.describe), wallet: (o, a) => live.walletView(o, a) };
   const server = startServer({ store, core, engine, agentOf: (w) => agentKeys.address(w) }, auth, store, { port: 0, allowedOrigins: [], publicUrl: "http://localhost", live, keys: agentKeys });

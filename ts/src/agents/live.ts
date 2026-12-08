@@ -3,10 +3,11 @@
 //     permission account + the permission with its limits. Arqen's sponsor pays the network fee and the rent (rent
 //     goes back to the sponsor on revoke), so the owner needs no SOL.
 //   - open/close: signed by the agent key (holds nothing) + the sponsor (fees). The program checks every limit.
-import { Transaction, type Connection, PublicKey } from "@solana/web3.js";
-import { SendError, submitRaw, withBudget } from "../keeper/chain";
-import { sendSigned, signWith, type TxSigner } from "./signer";
-import { ata, fetchAgentGrant, fetchOne, ix, pda, plainError, type MarketKeys, type Position } from "../sdk";
+import { Transaction, type Connection, PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import { withBudget } from "../keeper/chain";
+import type { GasKind, GasSponsor } from "./gas";
+import { signWith, type TxSigner } from "./signer";
+import { ata, fetchAgentGrant, fetchOne, ix, pda, type MarketKeys, type Position } from "../sdk";
 import type { LiveExec, MarketState, Side } from "./engine";
 import type { LiveChain } from "./server";
 import { UserError } from "./store";
@@ -15,12 +16,16 @@ const USDC = 1_000_000;
 const DAY = 86_400;
 
 export class LiveAgent implements LiveExec, LiveChain {
+  private readonly sponsor: TxSigner;
+
   constructor(
     private readonly conn: Connection,
-    private readonly sponsor: TxSigner,
+    private readonly gas: GasSponsor,
     private readonly collateralMint: PublicKey,
     private readonly markets?: { snapshot(): Promise<Map<string, MarketState>> },
-  ) {}
+  ) {
+    this.sponsor = gas.signer;
+  }
 
   private keys(m: MarketState): MarketKeys {
     return { market: m.address, feed: m.market.feed, vault: pda.vault(m.address), lpMint: pda.lpMint(m.address), collateralMint: m.market.collateralMint };
@@ -59,11 +64,7 @@ export class LiveAgent implements LiveExec, LiveChain {
     if (!tx.signatures.some((s) => s.publicKey.equals(new PublicKey(owner)) && s.signature)) throw new UserError("Your wallet didn't sign it.");
     // a deserialized tx has no expiry height: the latest one is an upper bound for this tx's blockhash
     const { lastValidBlockHeight } = await this.conn.getLatestBlockhash("confirmed");
-    try {
-      return await submitRaw(this.conn, tx.serialize(), tx.recentBlockhash!, lastValidBlockHeight);
-    } catch (e) {
-      throw new UserError(plainError(e, e instanceof SendError ? e.logs : []));
-    }
+    return this.gas.send("grant", owner, tx, lastValidBlockHeight);
   }
 
   async readGrant(owner: string, agent: string) {
@@ -100,7 +101,7 @@ export class LiveAgent implements LiveExec, LiveChain {
 
   async open(owner: PublicKey, agent: TxSigner, m: MarketState, side: Side, collateral: bigint, leverageBps: number, acceptablePrice: bigint): Promise<string> {
     const i = ix.openPositionAsAgent(agent.publicKey, this.sponsor.publicKey, owner, this.keys(m), side === "long" ? 0 : 1, collateral, leverageBps, acceptablePrice);
-    return this.sendPlain([i], [this.sponsor, agent], m);
+    return this.sendPlain("open", owner, [i], [this.sponsor, agent], m);
   }
 
   async close(owner: PublicKey, agent: TxSigner, m: MarketState): Promise<{ tx: string; receivedUsd: number }> {
@@ -108,7 +109,7 @@ export class LiveAgent implements LiveExec, LiveChain {
     if (!pos) throw new Error("no position on chain");
     const ownerAta = ata(owner, this.collateralMint);
     const before = await this.balance(ownerAta);
-    const tx = await this.sendPlain([ix.closePositionAsAgent(agent.publicKey, owner, this.keys(m), pos.rentPayer)], [this.sponsor, agent], m);
+    const tx = await this.sendPlain("close", owner, [ix.closePositionAsAgent(agent.publicKey, owner, this.keys(m), pos.rentPayer)], [this.sponsor, agent], m);
     const after = await this.balance(ownerAta);
     return { tx, receivedUsd: Number(after - before) / USDC };
   }
@@ -122,13 +123,12 @@ export class LiveAgent implements LiveExec, LiveChain {
     return b ? BigInt(b.value.amount) : 0n;
   }
 
-  private async sendPlain(ixs: Parameters<typeof sendSigned>[1], signers: TxSigner[], m: MarketState): Promise<string> {
-    try {
-      return await sendSigned(this.conn, ixs, signers, { cuLimit: 300_000, feeAccounts: [m.address] });
-    } catch (e) {
-      const logs = e instanceof SendError ? e.logs : [];
-      if (logs.some((l) => /AccountNotInitialized/.test(l))) throw new Error("This agent no longer has permission: the owner turned it off. Approve live trading again to continue.");
-      throw new Error(plainError(e, logs));
-    }
+  /** Agent transactions: the sponsor pays, the agent signs, the gas sponsor checks and sends. */
+  private async sendPlain(kind: GasKind, owner: PublicKey, ixs: TransactionInstruction[], signers: TxSigner[], m: MarketState): Promise<string> {
+    const all = await withBudget(this.conn, ixs, { cuLimit: 300_000, feeAccounts: [m.address] });
+    const { blockhash, lastValidBlockHeight } = await this.conn.getLatestBlockhash("confirmed");
+    const tx = new Transaction({ feePayer: this.sponsor.publicKey, blockhash, lastValidBlockHeight }).add(...all);
+    await signWith(tx, signers);
+    return this.gas.send(kind, owner.toBase58(), tx, lastValidBlockHeight);
   }
 }

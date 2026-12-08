@@ -95,6 +95,14 @@ export interface Activity {
   text: string;
 }
 
+export interface GasEntry {
+  at: number;
+  kind: string;
+  wallet: string;
+  lamports: number;
+  sig: string;
+}
+
 interface Data {
   owners: Record<string, Owner>;
   connections: Connection[];
@@ -102,9 +110,11 @@ interface Data {
   trades: TradeRow[];
   activity: Activity[];
   nonces: Record<string, { wallet: string; exp: number }>;
+  /** Network fees + rent the sponsor paid (last 48 h), for the spend limits. */
+  gas: GasEntry[];
 }
 
-const empty = (): Data => ({ owners: {}, connections: [], strategies: [], trades: [], activity: [], nonces: {} });
+const empty = (): Data => ({ owners: {}, connections: [], strategies: [], trades: [], activity: [], nonces: {}, gas: [] });
 export const newId = (prefix: string) => `${prefix}_${randomBytes(8).toString("hex")}`;
 
 export class Store {

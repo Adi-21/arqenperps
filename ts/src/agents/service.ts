@@ -3,6 +3,7 @@ import { PublicKey, type Connection } from "@solana/web3.js";
 import { Auth } from "./auth";
 import { makeBrain, makeCore } from "./core";
 import { Engine } from "./engine";
+import { gasLimitsFromEnv, GasSponsor, rpcGasChain, type GasLimits } from "./gas";
 import type { AgentKeys } from "./keys";
 import { LiveAgent } from "./live";
 import { Markets } from "./markets";
@@ -14,8 +15,11 @@ import { serveWeb } from "./web";
 export interface BootOptions {
   conn: Connection;
   collateralMint: PublicKey;
-  /** Pays network fees and rent for agents; holds no user money. */
+  /** The gas sponsor wallet: pays network fees and rent for agents; holds no user money. */
   sponsor: TxSigner;
+  gasLimits?: GasLimits;
+  /** Awaited on shutdown after the last save (e.g. copy the state to durable storage). */
+  onShutdown?: () => Promise<void>;
   store: Store;
   keys: AgentKeys;
   /** 32 bytes: signs sign-in sessions. */
@@ -30,7 +34,8 @@ export interface BootOptions {
 export function boot(o: BootOptions) {
   const auth = new Auth(o.store, o.sessionSecret, o.domain);
   const markets = new Markets(o.conn, o.collateralMint, o.symbols ?? ["BTC", "ETH", "SOL", "BONK", "WIF", "JUP", "PENGU", "FARTCOIN"]);
-  const live = new LiveAgent(o.conn, o.sponsor, o.collateralMint, markets);
+  const gas = new GasSponsor(o.sponsor, rpcGasChain(o.conn), o.store, o.gasLimits ?? gasLimitsFromEnv());
+  const live = new LiveAgent(o.conn, gas, o.collateralMint, markets);
   const engine = new Engine({
     store: o.store,
     brain: makeBrain(),
@@ -47,16 +52,21 @@ export function boot(o: BootOptions) {
     live,
     keys: o.keys,
     web: serveWeb,
+    gasStatus: () => gas.status(),
   });
   engine.run();
+  let stopping = false;
   const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
     engine.stop();
     o.store.flush();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    const done = (o.onShutdown ?? (async () => {}))().catch((e) => console.error(JSON.stringify({ e: "shutdown_save_failed", msg: String(e) })));
+    server.close(() => void done.then(() => process.exit(0)));
+    setTimeout(() => process.exit(0), 8000).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
   console.log(JSON.stringify({ t: new Date().toISOString(), e: "started", port: o.port, publicUrl: o.publicUrl, sponsor: o.sponsor.publicKey.toBase58() }));
-  return { server, engine, auth, live, markets };
+  return { server, engine, auth, live, markets, gas };
 }

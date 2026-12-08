@@ -42,7 +42,7 @@ const KEY = process.env.COINGECKO_API_KEY;
 const PRO = process.env.COINGECKO_PRO === "1";
 const API = KEY ? `https://${PRO ? "pro-api" : "api"}.coingecko.com/api/v3/onchain` : "https://api.geckoterminal.com/api/v2";
 const HEADERS: Record<string, string> = { accept: "application/json", ...(KEY ? { [PRO ? "x-cg-pro-api-key" : "x-cg-demo-api-key"]: KEY } : {}) };
-const CACHE_DIR = fileURLToPath(new URL("../../.cache/candles/", import.meta.url));
+const CACHE_DIR = process.env.CANDLE_CACHE_DIR ? process.env.CANDLE_CACHE_DIR.replace(/\/?$/, "/") : fileURLToPath(new URL("../../.cache/candles/", import.meta.url));
 const PAGE = 1000;
 
 export const mintOf = (m: Market) => TOKENS.find((t) => t.symbol === m)!.mint;

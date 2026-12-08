@@ -7,7 +7,8 @@ take profit at 8 %, never lose more than $20 a day"). The AI turns it into exact
 English, test them on real Solana market history, practice with fake money on live prices, and only then let the
 agent trade real money, inside limits **the Solana program enforces**, not our servers.
 
-> Status: running on **Solana devnet** (BTC, ETH, SOL, BONK, WIF, JUP perps markets with test USDC).
+> **App:** https://perps.arqen.trade/agents · Status: **Solana devnet** (BTC, ETH, SOL, BONK, WIF, JUP perps markets
+> with test USDC). Practice (paper money) and Live (on-chain) side by side.
 
 ---
 
@@ -17,7 +18,7 @@ The AI never holds your money and never gets a blank cheque.
 
 | You sign once, on chain | What it means |
 |---|---|
-| **Agent key** | A separate key that can *only* open and close perps positions for you. It can't withdraw, transfer or change your limits. |
+| **Agent key** | A separate key that can *only* open and close perps positions for you. It can't withdraw, transfer or change your limits. It holds no money. |
 | **Per-trade limit** | Most collateral one trade can use. |
 | **Daily limit** | Most collateral the agent can use in 24 hours. |
 | **Max leverage** | The agent can't go above it, whatever the AI says. |
@@ -30,6 +31,23 @@ The AI never holds your money and never gets a blank cheque.
   without us.
 - Closing a position **always works**, even when the agent is paused or expired, so you're never stuck.
 - If our servers were compromised, the worst case is still bounded by the limits you signed.
+
+## No SOL needed: Arqen pays the gas
+
+Owners and agents never need SOL. One Arqen wallet (the gas sponsor) pays network fees and the refundable account
+rent for every approval, trade and exit, and only for transactions someone else already authorized: the owner's own
+signature, or an agent trade the program checks against the owner's limits. The sponsor is never an owner or an agent,
+so it can't move anyone's money.
+
+- **Simulated first.** A bad signature, a broken limit or a failing trade is refused before sending: it costs nothing
+  and you get a plain reason.
+- **Spend guards.** Rolling SOL limits per hour and per day, a balance reserve, per-owner daily counts, and a kill switch.
+- **Exits first.** Closing a position ignores the spend limits and the reserve, so a rush of new trades can never leave a
+  position stuck. Turning an agent off is always allowed.
+
+**Agent keys** are created per owner on the first live approval (practice needs none), stored only encrypted and bound
+to that owner and that agent address: a key copied onto another account doesn't open. The encryption is pluggable
+(`ts/src/agents/keys.ts`); production uses a managed key service so no master secret sits on a server.
 
 ## How it works
 
@@ -90,7 +108,7 @@ See [RISK.md](RISK.md) for the program's safety model and the tests behind each 
 ```bash
 cd ts && pnpm install
 pnpm exec tsx --test src/*.test.ts src/agents/*.test.ts     # unit tests
-npx tsx scripts/backtest.ts examples/sol-breakout.json --days 7   # backtest on real history
+npx tsx scripts/backtest.ts examples/sol-breakout-15m.json --days 7   # backtest on real history
 ```
 
 Program tests: `cargo test -p arqen-maker`.
@@ -100,7 +118,7 @@ Program tests: `cargo test -p arqen-maker`.
 ```
 programs/arqen-maker   Solana program (Anchor): markets, LP pools, trading, agent permissions
 ts/src/sdk.ts          TypeScript SDK (instructions, accounts, PDAs)
-ts/src/agents          agents service: sign-in, MCP tools, strategy rules, backtest, engine, web page
+ts/src/agents          agents service: sign-in, MCP tools, strategy rules, backtest, engine, gas sponsor, web page
 ts/src/keeper          price keeper (multi-venue Solana prices → on-chain feeds)
 ts/examples            example strategies
 ```

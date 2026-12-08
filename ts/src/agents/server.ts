@@ -36,6 +36,8 @@ export interface ServerOpts {
   keys: AgentKeys;
   /** Static web page (sign in, connect AI, approvals, live view). Returns false if the path isn't one of its files. */
   web?: (pathname: string, res: ServerResponse) => boolean;
+  /** Gas sponsor state for /health (address, balance, spend, paused). */
+  gasStatus?: () => Promise<unknown>;
 }
 
 export const INSTRUCTIONS = `Arqen Agents runs AI trading agents on Arqen perps (Solana). The user's own wallet holds the money; a deterministic engine trades the rules you set; limits the user signs on chain cap what the agent can ever do. Gas is paid by Arqen.
@@ -109,7 +111,10 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
     const ip = (req.headers["cf-connecting-ip"] as string | undefined) ?? req.socket.remoteAddress ?? "?";
     try {
       if (req.method === "GET" && o.web && !url.pathname.startsWith("/v1/") && !url.pathname.startsWith("/mcp") && o.web(url.pathname, res)) return;
-      if (url.pathname === "/health") return send(res, 200, { ok: true, strategies: store.d.strategies.length, running: store.d.strategies.filter((s) => s.status === "running").length }, cors);
+      if (url.pathname === "/health") {
+        const gas = o.gasStatus ? await o.gasStatus().catch(() => null) : undefined;
+        return send(res, 200, { ok: true, strategies: store.d.strategies.length, running: store.d.strategies.filter((s) => s.status === "running").length, gas }, cors);
+      }
 
       // ── MCP ──
       if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
