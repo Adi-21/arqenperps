@@ -54,6 +54,20 @@ export interface LiveRequest {
   decidedAt?: number;
 }
 
+/** One decision the engine made when a candle closed (shown in the app and to AI tools). */
+export interface Check {
+  /** When the engine checked (ms). */
+  at: number;
+  /** Open time (ms) of the candle it judged. */
+  candleAt: number;
+  outcome: "opened" | "no_signal" | "blocked" | "skipped" | "failed" | "holding" | "waiting";
+  /** The signal's side (also set when blocked or skipped). */
+  side: "long" | "short" | null;
+  reason: string;
+  /** live = candle built from Arqen's own price; market = re-checked on the market's own candle. */
+  source: "live" | "market";
+}
+
 export interface StrategyRow {
   id: string;
   wallet: string;
@@ -76,6 +90,9 @@ export interface StrategyRow {
   lastLossAt?: number;
   dayKey?: string;
   dayPnlUsd?: number;
+  /** The engine's newest decision and the last few (newest first). */
+  lastCheck?: Check;
+  checks?: Check[];
 }
 
 export interface TradeRow {

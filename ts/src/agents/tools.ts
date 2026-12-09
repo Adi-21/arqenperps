@@ -16,6 +16,8 @@ export interface AgentCore {
   presets(): Array<{ id: string; title: string; spec: unknown } & Record<string, unknown>>;
   backtest(spec: unknown, days: number): Promise<Record<string, unknown> & { trades: unknown[] }>;
   markets(): Promise<Array<Record<string, unknown>>>;
+  /** The market read for a market and timeframe (trend, momentum, levels, how similar setups played out). */
+  read?(market: string, timeframe: string, horizon: number): Promise<Record<string, unknown>>;
   wallet(owner: string, agent: string | null): Promise<Record<string, unknown>>;
 }
 
@@ -23,7 +25,14 @@ export interface ToolCtx {
   store: Store;
   core: AgentCore;
   /** Starts/stops strategies in the engine. */
-  engine: { start(s: StrategyRow): void; pause(s: StrategyRow, reason: string): void; end(s: StrategyRow): Promise<string>; view?(s: StrategyRow): Record<string, unknown> | null };
+  engine: {
+    start(s: StrategyRow): void;
+    pause(s: StrategyRow, reason: string): void;
+    end(s: StrategyRow): Promise<string>;
+    view?(s: StrategyRow): Record<string, unknown> | null;
+    /** The engine's last decisions, next check time and market read for a strategy. */
+    insight?(s: StrategyRow): Record<string, unknown>;
+  };
   /** The owner's agent address, or null before the first live approval. */
   agentOf(wallet: string): string | null;
 }
@@ -47,6 +56,7 @@ const view = (s: StrategyRow, ctx: ToolCtx) => ({
   id: s.id, name: s.name, version: s.version, mode: s.mode, status: s.status, pausedReason: s.pausedReason ?? null,
   rules: ctx.core.describe(s.spec), spec: s.spec, position: ctx.engine.view ? ctx.engine.view(s) : (s.position ?? null), paper: s.paper ?? null,
   liveRequest: s.liveRequest ? { status: s.liveRequest.status, caps: s.liveRequest.caps, requestedBy: s.liveRequest.requestedBy } : null,
+  ...(ctx.engine.insight ? ctx.engine.insight(s) : { lastCheck: s.lastCheck ?? null, recentChecks: s.checks ?? [], nextCheckAt: null, read: null }),
 });
 const tradesOf = (ctx: ToolCtx, wallet: string, id?: string) =>
   ctx.store.d.trades.filter((t) => t.wallet === wallet && (!id || t.strategyId === id)).slice(-MAX_TRADES_SHOWN).reverse();
@@ -76,6 +86,21 @@ export const TOOLS: Tool[] = [
     async run(ctx) {
       const markets = await ctx.core.markets();
       return { summary: `${markets.length} markets.`, data: { markets } };
+    },
+  }),
+  tool({
+    name: "analyze_market", title: "Market read", scope: "read", readOnly: true,
+    input: {
+      market: z.string().min(1).max(64).describe("An Arqen market (BTC, ETH, SOL, BONK, WIF, JUP, ...) or a Solana token address"),
+      timeframe: z.enum(["1m", "5m", "15m", "1h"]).default("15m").describe("Candle size"),
+      horizon: z.number().int().min(1).max(48).default(4).describe("How many candles ahead the outlook looks"),
+    },
+    description: "Reads the market's candles: trend, momentum (RSI), volatility, support and resistance, the last candle's shape, and how similar past setups played out over the next few candles (with how many times it was seen). Use it before building or changing a strategy, and to explain what the agent sees. It is a base rate from history, not a promise.",
+    async run(ctx, _who, a) {
+      if (!ctx.core.read) throw new UserError("The market read is not available here.");
+      const r = await ctx.core.read(a.market, a.timeframe, a.horizon);
+      const lines = ["trend", "momentum", "volatility", "levels", "pattern", "outlook", "track", "range"].map((k) => String((r[k] as { text?: string } | undefined)?.text ?? "")).filter(Boolean);
+      return { summary: [String(r.summary ?? ""), ...lines].join("\n"), data: r };
     },
   }),
   tool({
@@ -118,7 +143,7 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "get_strategy", title: "Strategy", scope: "read", readOnly: true, input: IdArg,
-    description: "One strategy: its rules, status, open position, practice account and recent trades.",
+    description: "One strategy: its rules, status, open position, practice account, recent trades, the agent's last checks (what it decided on each candle close and why, including signals that were blocked), when it checks next, and its market read.",
     async run(ctx, who, a) {
       const s = ctx.store.strategy(who.wallet, a.strategy_id);
       return { summary: `${s.name}: ${s.mode} ${s.status}.`, data: { ...view(s, ctx), trades: tradesOf(ctx, who.wallet, s.id) } };

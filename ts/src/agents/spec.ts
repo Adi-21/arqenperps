@@ -51,6 +51,14 @@ const num = (label: string, min: number, max: number, unit = "") =>
 const int = (label: string, min: number, max: number, unit = "") =>
   num(label, min, max, unit).refine(Number.isInteger, `${label} must be a whole number.`);
 
+/** Settings of the market read when it decides trades (the outlook signal and the outlook filter). */
+const OutlookFields = (edge: number) => ({
+  horizon: int("Read horizon", 1, 48, " candles").default(4),
+  min_edge_pct: num("Read edge", 51, 95, "%").default(edge),
+  min_samples: int("Read samples", 5, 500).default(20),
+  sample_bars: int("Read history", 100, 2_000, " candles").default(500),
+});
+
 const MaKind = z.enum(["sma", "ema"], { errorMap: () => ({ message: "Average type must be sma or ema." }) });
 
 export const Signal = z.discriminatedUnion(
@@ -66,8 +74,11 @@ export const Signal = z.discriminatedUnion(
     z.object({ type: z.literal("momentum"), bars: int("Momentum window", 1, 500, " candles"), min_move_pct: num("Momentum move", 0.01, 100, "%") }).strict(),
     /** Opens on a fixed clock: every `bars` candles (counted from 00:00 UTC, 1 Jan 1970). */
     z.object({ type: z.literal("every"), bars: int("Repeat interval", 1, 10_000, " candles") }).strict(),
+    /** The market read: long when at least `min_edge_pct`% of similar past setups (trend, RSI zone, momentum) rose
+     *  `horizon` candles later, seen at least `min_samples` times in the last `sample_bars` candles; short when they fell. */
+    z.object({ type: z.literal("outlook"), ...OutlookFields(58) }).strict(),
   ],
-  { errorMap: (issue, ctx) => (issue.code === "invalid_union_discriminator" ? { message: "Signal type must be breakout, ma_cross, rsi, momentum or every." } : { message: ctx.defaultError }) },
+  { errorMap: (issue, ctx) => (issue.code === "invalid_union_discriminator" ? { message: "Signal type must be breakout, ma_cross, rsi, momentum, every or outlook." } : { message: ctx.defaultError }) },
 );
 export type Signal = z.infer<typeof Signal>;
 
@@ -81,6 +92,8 @@ export const PerpStrategySpecObject = z
     signal: Signal,
     /** Longs only while the close is above this average; shorts only while below. */
     trend_filter: z.object({ ma: int("Trend average", 2, 500, " candles"), kind: MaKind.default("sma") }).strict().optional(),
+    /** Only enters when the market read agrees with the signal's side (any signal type). */
+    outlook_filter: z.object(OutlookFields(55)).strict().optional(),
     entry: z
       .object({
         collateral_usd: num("Collateral", 1, 1_000_000, " USDC"),
@@ -162,6 +175,11 @@ const LABELS: Record<string, string> = {
   slow: "Slow average",
   min_move_pct: "Momentum move",
   ma: "Trend average",
+  horizon: "Read horizon",
+  min_edge_pct: "Read edge",
+  min_samples: "Read samples",
+  sample_bars: "Read history",
+  outlook_filter: "Market read filter",
 };
 
 /** Zod issues → plain sentences a trader can act on. */

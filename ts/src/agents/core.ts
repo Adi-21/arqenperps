@@ -12,6 +12,7 @@ import { Markets } from "./markets";
 import { ensurePricePool } from "./tokens";
 import { CATALOG } from "./catalog";
 import { canEnter, entrySignal, exitCheck, historyNeeded } from "./signals";
+import { marketRead, outlookBars, TRACK_BARS, type Tf } from "./read";
 import { isArqenMarket, liquidationDistancePct, paramsFor, parseSpec, TIMEFRAME_MS, type PerpStrategySpec, type Timeframe } from "./spec";
 import { UserError } from "./store";
 import type { AgentCore } from "./tools";
@@ -29,6 +30,8 @@ export function makeBrain(): Brain {
       await ensurePricePool(market);
       return history(market, tf as Timeframe, bars, { background: true }); // waits behind backtests and search
     },
+    // the newest finished candles, ahead of background polling (a strategy may enter on them)
+    recent: (market, tf, bars) => history(market, tf as Timeframe, bars),
   };
 }
 
@@ -144,6 +147,26 @@ export function makeCore(d: { markets: Markets; live: LiveAgent; engine: Engine 
         equity: r.equity.filter((_, i) => i % step === 0 || i === r.equity.length - 1).map((e) => ({ t: new Date(e.t).toISOString(), equity: +e.equity.toFixed(2) })),
         dataSource: poolNote(s.market),
       };
+    },
+    async read(marketIn, timeframe, horizon) {
+      const tf = timeframe as Tf;
+      const p = parseSpec({ name: "read", market: marketIn, signal: { type: "every", bars: 1 }, entry: { collateral_usd: 1, leverage: 1 }, exits: { stop_loss_pct: 1 }, risk: { capital_usd: 1, daily_loss_limit_usd: 1 } });
+      if (!p.ok) throw new UserError(p.errors.find((e) => /Market/.test(e)) ?? "Unknown market.");
+      const market = p.spec.market;
+      const need = outlookBars(horizon, 500) + TRACK_BARS + horizon; // the read + its track record
+      let bars = d.engine.barsOf(market, tf);
+      if (!bars || bars.length < need) {
+        await ensurePricePool(market);
+        const got = await Promise.race([history(market, tf, need), new Promise<null>((res) => setTimeout(() => res(null), 40_000))]);
+        if (!got) throw new UserError(`Still loading ${marketLabel(market)} candles. Ask again in a minute.`);
+        bars = got;
+        d.engine.follow(market, tf); // keep this market's candles live from now on
+      }
+      try {
+        return marketRead(market, tf, bars, { horizon }) as unknown as Record<string, unknown>;
+      } catch (e) {
+        throw new UserError(e instanceof Error ? e.message : "Not enough candles for a read yet.");
+      }
     },
     async markets() {
       const snap = d.engine.last.size ? d.engine.last : await d.markets.snapshot();

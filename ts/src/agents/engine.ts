@@ -11,7 +11,8 @@ import type { PublicKey } from "@solana/web3.js";
 import type { TxSigner } from "./signer";
 import { bpsOf, closePnl, liquidationPnl, liquidationPrice, positionPnl, quoteOpen, scaledToUsd, LONG, SHORT, type FeedLike, type MarketLike } from "../math";
 import type { Store, StrategyRow, TradeRow } from "./store";
-import { newId, UserError } from "./store";
+import { newId, UserError, type Check } from "./store";
+import { marketRead, type MarketRead } from "./read";
 
 export interface Bar { t: number; o: number; h: number; l: number; c: number }
 export type Side = "long" | "short";
@@ -19,11 +20,13 @@ export interface PosView { side: Side; entryPrice: number; openedAt: number; pea
 
 /** The strategy rule functions (pure; shared with the backtester). */
 export interface Brain {
-  entrySignal(spec: unknown, closedBars: Bar[]): { side: Side | null; reason: string };
+  entrySignal(spec: unknown, closedBars: Bar[]): { side: Side | null; reason: string; waiting?: boolean };
   exitCheck(spec: unknown, pos: PosView, price: number, nowMs: number): { close: boolean; reason: string };
   canEnter(spec: unknown, st: { dayPnlUsd: number; lastLossAt?: number }, nowMs: number): { ok: boolean; reason: string };
   /** Real history for indicator warm-up (newest last). */
   history(market: string, timeframe: string, bars: number): Promise<Bar[]>;
+  /** The newest few finished candles from the same market data the backtest uses (to correct live-built candles). */
+  recent?(market: string, timeframe: string, bars: number): Promise<Bar[]>;
 }
 
 export interface MarketState {
@@ -31,6 +34,8 @@ export interface MarketState {
   address: PublicKey;
   market: MarketLike & { collateralMint: PublicKey; feed: PublicKey };
   feed: FeedLike;
+  /** The chain's clock (unix seconds) when this snapshot was read; absent for practice-only token markets. */
+  chainTs?: number;
 }
 
 /** Live trading through the on-chain agent grant. */
@@ -51,6 +56,8 @@ export interface EngineDeps {
   agentSigner(wallet: string): Promise<TxSigner>;
   toPubkey(s: string): PublicKey;
   tickMs?: number;
+  /** Wait after a candle closes before fetching the market's own candle (its data lags a few seconds). */
+  correctDelayMs?: number;
   log?: (o: Record<string, unknown>) => void;
 }
 
@@ -58,6 +65,8 @@ interface Spec {
   name: string;
   market: string;
   timeframe: "1m" | "5m" | "15m" | "1h";
+  signal?: { type?: string; horizon?: number; sample_bars?: number };
+  outlook_filter?: { horizon?: number; sample_bars?: number };
   entry: { collateral_usd: number; leverage: number; max_slippage_bps?: number };
   risk: { capital_usd: number };
 }
@@ -84,6 +93,9 @@ interface Pos {
 const TF_MS: Record<Spec["timeframe"], number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000 };
 const WARMUP_BARS = 3000; // covers the longest averages a spec allows, so live indicators match the backtest
 const MAX_FAILURES = 3;
+const MAX_CHECKS = 20;
+/** Live-built candles are corrected from market data only for 5m and longer (1m would spend the data budget). */
+const CORRECT_MIN_TF_MS = 300_000;
 const USDC = 1_000_000;
 const usd = (x: bigint) => Number(x) / USDC;
 const toUnits = (x: number) => BigInt(Math.round(x * USDC));
@@ -107,6 +119,32 @@ class Candles {
     else Object.assign(this.cur, { h: Math.max(this.cur.h, price), l: Math.min(this.cur.l, price), c: price });
     return closed;
   }
+
+  /** Replace finished candles with the market's own candles of the same time (the backtest's data); fills gaps.
+   *  Returns how many candles changed. The candle still forming is never touched. */
+  merge(bars: readonly Bar[]): number {
+    const curT = this.cur?.t ?? Infinity;
+    const byT = new Map(this.closed.map((b, i) => [b.t, i]));
+    let changed = 0;
+    let added = false;
+    for (const b of bars) {
+      if (!(b.t < curT)) continue;
+      const i = byT.get(b.t);
+      const nb = { t: b.t, o: b.o, h: b.h, l: b.l, c: b.c };
+      if (i === undefined) {
+        if (this.closed.length && b.t < this.closed[0]!.t) continue;
+        this.closed.push(nb);
+        added = true;
+        changed++;
+      } else {
+        const old = this.closed[i]!;
+        if (old.o !== nb.o || old.h !== nb.h || old.l !== nb.l || old.c !== nb.c) changed++;
+        this.closed[i] = nb;
+      }
+    }
+    if (added) this.closed.sort((a, b) => a.t - b.t);
+    return changed;
+  }
 }
 
 export class Engine {
@@ -116,6 +154,11 @@ export class Engine {
   private busy = false;
   /** Latest market snapshot (for tools and the web page). */
   last = new Map<string, MarketState>();
+  /** Latest market read per market:timeframe:horizon (refreshed when a candle closes). */
+  private reads = new Map<string, MarketRead>();
+  private correcting = new Set<string>();
+  /** market:timeframe → open time of a candle just corrected from market data (picked up by the next tick). */
+  private corrected = new Map<string, number>();
   private readonly log: (o: Record<string, unknown>) => void;
 
   constructor(private readonly d: EngineDeps) {
@@ -126,7 +169,7 @@ export class Engine {
     if (this.timer) return;
     const loop = async () => {
       await this.tick().catch((e) => this.log({ e: "tick_error", err: String(e) }));
-      this.timer = setTimeout(loop, this.d.tickMs ?? 2000);
+      this.timer = setTimeout(loop, this.d.tickMs ?? 1000);
     };
     void loop();
   }
@@ -207,6 +250,74 @@ export class Engine {
     };
   }
 
+  /** What the agent last decided and why, when it checks next, and its read of the market (for the app and AI tools). */
+  insight(s: StrategyRow): { lastCheck: Check | null; recentChecks: Check[]; nextCheckAt: number | null; read: MarketRead | null } {
+    const spec = s.spec as Spec;
+    const tfMs = TF_MS[spec.timeframe] ?? 900_000;
+    const now = Date.now();
+    return {
+      lastCheck: s.lastCheck ?? null,
+      recentChecks: s.checks ?? [],
+      nextCheckAt: s.status === "running" ? Math.floor(now / tfMs) * tfMs + tfMs : null,
+      read: this.reads.get(this.readKey(spec)) ?? null,
+    };
+  }
+
+  /** Finished candles the engine holds for a market (live-built, corrected from market data), or null. */
+  barsOf(market: string, tf: Spec["timeframe"]): Bar[] | null {
+    return this.candles.get(`${market}:${tf}`)?.closed ?? null;
+  }
+
+  /** Start keeping candles for a market (history is merged in when it arrives). */
+  follow(market: string, tf: Spec["timeframe"]) {
+    void this.warm(market, tf);
+  }
+
+  private readOpts(spec: Spec) {
+    const o = spec.signal?.type === "outlook" ? spec.signal : spec.outlook_filter;
+    return { horizon: o?.horizon ?? 4, sampleBars: o?.sample_bars ?? 500 };
+  }
+  private readKey(spec: Spec) {
+    const o = this.readOpts(spec);
+    return `${spec.market}:${spec.timeframe}:${o.horizon}:${o.sampleBars}`;
+  }
+  private refreshRead(spec: Spec) {
+    const c = this.candles.get(`${spec.market}:${spec.timeframe}`);
+    if (!c || c.closed.length < 80) return;
+    try {
+      this.reads.set(this.readKey(spec), marketRead(spec.market, spec.timeframe, c.closed, this.readOpts(spec)));
+    } catch {
+      /* too few candles: no read yet */
+    }
+  }
+
+  private check(s: StrategyRow, c: Omit<Check, "at">, nowMs: number) {
+    const row: Check = { at: nowMs, ...c };
+    s.lastCheck = row;
+    s.checks = [row, ...(s.checks ?? [])].slice(0, MAX_CHECKS);
+    this.d.store.save();
+  }
+
+  /** After a candle closes, fetch the market's own candle for it (the data the backtest uses) and correct ours. */
+  private scheduleCorrection(market: string, tf: Spec["timeframe"], candleAt: number) {
+    const key = `${market}:${tf}`;
+    if (!this.d.brain.recent || TF_MS[tf] < CORRECT_MIN_TF_MS || this.correcting.has(key)) return;
+    this.correcting.add(key);
+    const t = setTimeout(() => {
+      void this.d.brain.recent!(market, tf, 4)
+        .then((bars) => {
+          const c = this.candles.get(key);
+          if (!c) return;
+          const changed = c.merge(bars);
+          if (bars.some((b) => b.t === candleAt)) this.corrected.set(key, candleAt);
+          if (changed) this.log({ e: "candles_corrected", market, tf, candleAt, changed });
+        })
+        .catch((e) => this.log({ e: "correct_failed", market, tf, err: String(e) }))
+        .finally(() => this.correcting.delete(key));
+    }, this.d.correctDelayMs ?? 20_000);
+    t.unref?.();
+  }
+
   // ── the loop ──
   async tick(nowMs = Date.now()) {
     if (this.busy) return;
@@ -225,9 +336,23 @@ export class Engine {
           if (c && px > 0 && c.push(px, nowMs)) closedNow.add(key);
         }
       }
+      // candles corrected from market data since the last tick: re-read them (and re-check flat strategies)
+      const correctedNow = new Map(this.corrected);
+      this.corrected.clear();
+      const running = active.filter((s) => s.status === "running");
+      for (const key of closedNow) {
+        const [market, tf] = key.split(":") as [string, Spec["timeframe"]];
+        const c = this.candles.get(key)!;
+        if (running.some((s) => `${(s.spec as Spec).market}:${(s.spec as Spec).timeframe}` === key) && c.closed.length) this.scheduleCorrection(market, tf, c.closed.at(-1)!.t);
+      }
+      for (const s of running) {
+        const spec = s.spec as Spec;
+        const key = `${spec.market}:${spec.timeframe}`;
+        if (closedNow.has(key) || correctedNow.has(key)) this.refreshRead(spec);
+      }
       for (const s of active) {
         try {
-          await this.step(s, markets, closedNow, nowMs);
+          await this.step(s, markets, closedNow, nowMs, correctedNow);
         } catch (e) {
           this.fail(s, e);
         }
@@ -237,7 +362,7 @@ export class Engine {
     }
   }
 
-  private async step(s: StrategyRow, markets: Map<string, MarketState>, closedNow: Set<string>, nowMs: number) {
+  private async step(s: StrategyRow, markets: Map<string, MarketState>, closedNow: Set<string>, nowMs: number, correctedNow = new Map<string, number>()) {
     const spec = s.spec as Spec;
     const m = markets.get(spec.market);
     if (!m) return;
@@ -261,23 +386,67 @@ export class Engine {
         }
       }
       const x = this.d.brain.exitCheck(spec, pos, price, nowMs);
-      if (x.close) await this.closePos(s, m, x.reason, nowMs);
+      if (x.close) {
+        await this.closePos(s, m, x.reason, nowMs);
+        return;
+      }
+      const hkey = `${spec.market}:${spec.timeframe}`;
+      const hc = this.candles.get(hkey);
+      if (closedNow.has(hkey) && hc?.closed.length && s.status === "running") this.check(s, { candleAt: hc.closed.at(-1)!.t, outcome: "holding", side: pos.side, reason: this.holdReason(spec, pos, price), source: "live" }, nowMs);
       return;
     }
 
     // entries: only on a closed bar of the strategy's timeframe, only while running
     if (s.status !== "running") return;
     const key = `${spec.market}:${spec.timeframe}`;
-    if (!this.candles.has(key)) return void this.warm(spec.market, spec.timeframe);
-    if (!closedNow.has(key)) return;
+    const c = this.candles.get(key);
+    if (!c) return void this.warm(spec.market, spec.timeframe);
+    let source: Check["source"];
+    if (closedNow.has(key)) source = "live";
+    else if (correctedNow.has(key)) {
+      // the market's own candle arrived: re-check it only if it is still the newest one, it is still early in the
+      // next candle, and the first check (on our live-built candle) found nothing
+      const at = correctedNow.get(key)!;
+      const tfMs = TF_MS[spec.timeframe];
+      const fresh = c.closed.at(-1)?.t === at && nowMs - (at + tfMs) < Math.min(tfMs / 3, 300_000);
+      if (!fresh || s.lastCheck?.candleAt !== at || s.lastCheck.outcome !== "no_signal") return;
+      source = "market";
+    } else return;
+    const candleAt = c.closed.at(-1)?.t ?? Math.floor(nowMs / TF_MS[spec.timeframe]) * TF_MS[spec.timeframe] - TF_MS[spec.timeframe];
+    const sig = this.d.brain.entrySignal(spec, c.closed);
     const gate = this.d.brain.canEnter(spec, { dayPnlUsd: s.dayPnlUsd ?? 0, lastLossAt: s.lastLossAt }, nowMs);
-    if (!gate.ok) return;
-    const sig = this.d.brain.entrySignal(spec, this.candles.get(key)!.closed);
-    if (!sig.side) return;
-    await this.openPos(s, m, sig.side, sig.reason, nowMs);
+    if (!gate.ok) {
+      this.check(s, { candleAt, outcome: "blocked", side: sig.side, reason: sig.side ? `${gate.reason} (${sig.reason})` : gate.reason, source }, nowMs);
+      if (sig.side) this.note(s, `${sig.side} signal blocked: ${gate.reason}`);
+      return;
+    }
+    if (!sig.side) {
+      this.check(s, { candleAt, outcome: sig.waiting ? "waiting" : "no_signal", side: null, reason: sig.reason, source }, nowMs);
+      return;
+    }
+    try {
+      const skipped = await this.openPos(s, m, sig.side, source === "market" ? `${sig.reason} (re-checked on the market's own candle)` : sig.reason, nowMs);
+      this.check(s, skipped ? { candleAt, outcome: "skipped", side: sig.side, reason: `${sig.side} signal skipped: ${skipped}`, source } : { candleAt, outcome: "opened", side: sig.side, reason: sig.reason, source }, nowMs);
+    } catch (e) {
+      this.check(s, { candleAt, outcome: "failed", side: sig.side, reason: `${sig.side} signal, but the trade failed: ${e instanceof Error && /limit|paused|expired|can't trade|permission/i.test(e.message) ? e.message : "the transaction did not go through"}`, source }, nowMs);
+      throw e;
+    }
   }
 
-  private async openPos(s: StrategyRow, m: MarketState, side: Side, reason: string, nowMs: number) {
+  private holdReason(spec: Spec & { exits?: { stop_loss_pct?: number; take_profit_pct?: number } }, pos: Pos, price: number): string {
+    const dir = pos.side === "long" ? 1 : -1;
+    const move = ((price / pos.entryPrice - 1) * 100 * dir).toFixed(2);
+    const fmt = (p: number) => `$${p >= 100 ? p.toFixed(2) : p >= 1 ? p.toFixed(4) : p.toPrecision(4)}`;
+    const sl = spec.exits?.stop_loss_pct;
+    const tp = spec.exits?.take_profit_pct;
+    const parts = [`Holding a ${pos.side} from ${fmt(pos.entryPrice)}: now ${fmt(price)} (${Number(move) >= 0 ? "+" : ""}${move}%).`];
+    if (sl) parts.push(`Stop-loss at ${fmt(pos.entryPrice * (1 - (dir * sl) / 100))}.`);
+    if (tp) parts.push(`Take-profit at ${fmt(pos.entryPrice * (1 + (dir * tp) / 100))}.`);
+    return parts.join(" ");
+  }
+
+  /** Opens a trade; returns why it was skipped, or null when it opened. Throws if a live trade failed. */
+  private async openPos(s: StrategyRow, m: MarketState, side: Side, reason: string, nowMs: number): Promise<string | null> {
     const spec = s.spec as Spec;
     const sideN = side === "long" ? LONG : SHORT;
     const collateral = toUnits(spec.entry.collateral_usd);
@@ -286,14 +455,14 @@ export class Engine {
     const q = quoteOpen(m.market, m.feed, sideN, collateral, BigInt(levBps), nowSec);
     if (!q.ok) {
       this.note(s, `skipped a ${side} entry: ${q.message}`);
-      return;
+      return q.message ?? "the market refused this size right now";
     }
     const feeUsd = usd(q.fee);
     let tx: string | undefined;
     if (s.mode === "paper") {
       if (!s.paper || s.paper.cashUsd < usd(collateral) + feeUsd) {
         this.note(s, "skipped an entry: not enough practice money left");
-        return;
+        return "not enough practice money left";
       }
       s.paper.cashUsd -= usd(collateral) + feeUsd;
     } else {
@@ -312,6 +481,7 @@ export class Engine {
     s.position = pos as unknown as Record<string, unknown>;
     s.failures = 0;
     this.trade(s, { action: "open", side, price: entryPrice, collateralUsd: pos.collateralUsd, notionalUsd: pos.notionalUsd, feeUsd, pnlUsd: 0, reason, at: nowMs, tx });
+    return null;
   }
 
   /** Returns a short result text, or null if a live close failed. */

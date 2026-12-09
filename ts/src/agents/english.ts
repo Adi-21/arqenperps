@@ -40,6 +40,13 @@ function entryLines(s: PerpStrategySpec): string[] {
       return both(`when the price has risen ${pct(sig.min_move_pct)} or more over the last ${candles(sig.bars)}`, `when the price has fallen ${pct(sig.min_move_pct)} or more over the last ${candles(sig.bars)}`);
     case "every":
       return [`Opens a ${s.direction} every ${candles(sig.bars)} on a fixed clock (when no trade is open).`];
+    case "outlook": {
+      const seen = `seen at least ${sig.min_samples} times in the last ${candles(sig.sample_bars)}`;
+      return both(
+        `when at least ${pct(sig.min_edge_pct)} of similar past setups (same trend, RSI zone and momentum) rose over the next ${candles(sig.horizon)}, ${seen}`,
+        `when at least ${pct(sig.min_edge_pct)} of similar past setups (same trend, RSI zone and momentum) fell over the next ${candles(sig.horizon)}, ${seen}`,
+      );
+    }
   }
 }
 
@@ -67,6 +74,12 @@ export function describeSpec(s: PerpStrategySpec, params: MarketParams = paramsF
     const kind = s.trend_filter.kind === "ema" ? "exponential" : "simple";
     lines.push(
       `Only goes long while the price is above its ${s.trend_filter.ma}-candle ${kind} average, and only short while it is below.`,
+    );
+  }
+  if (s.outlook_filter) {
+    const f = s.outlook_filter;
+    lines.push(
+      `Only enters when the market read agrees: at least ${pct(f.min_edge_pct)} of similar past setups moved the same way over the next ${candles(f.horizon)} (seen at least ${f.min_samples} times in the last ${candles(f.sample_bars)}).`,
     );
   }
   lines.push(

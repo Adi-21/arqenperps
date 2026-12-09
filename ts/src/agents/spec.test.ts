@@ -63,7 +63,7 @@ test("refusals, in plain words", () => {
   refuses({ signal: { type: "ma_cross", fast: 30, slow: 10 } }, /fast average must be shorter/);
   refuses({ signal: { type: "rsi", period: 14, below: 70, above: 30 } }, /RSI buy level must be below/);
   refuses({ signal: { type: "every", bars: 4 }, direction: "both" }, /needs one direction/);
-  refuses({ signal: { type: "fibonacci" } }, /^Signal type must be breakout, ma_cross, rsi, momentum or every\.$/);
+  refuses({ signal: { type: "fibonacci" } }, /^Signal type must be breakout, ma_cross, rsi, momentum, every or outlook\.$/);
   refuses({ exits: { stop_loss_pct: 2, take_profit: [{ at_pct: 3, sell_pct: 50 }] } }, /^Unknown setting: take_profit\.$/);
   refuses({ timeframe: "4h" }, /^Timeframe must be 1m, 5m, 15m or 1h\.$/);
   refuses({ name: "" }, /^Give the strategy a name\.$/);

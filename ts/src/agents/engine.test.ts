@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { usdToScaled } from "../math";
-import { Engine, type Bar, type Brain, type LiveExec, type MarketState, type PosView } from "./engine";
+import { Engine, type Bar, type Brain, type EngineDeps, type LiveExec, type MarketState, type PosView } from "./engine";
 import { keypairSigner } from "./signer";
 import { Store, type StrategyRow } from "./store";
 
@@ -33,7 +33,7 @@ const brain = (over: Partial<Brain> = {}): Brain => ({
   ...over,
 });
 
-function setup(o: { brain?: Brain; live?: Partial<LiveExec>; mode?: "paper" | "live" } = {}) {
+function setup(o: { brain?: Brain; live?: Partial<LiveExec>; mode?: "paper" | "live"; deps?: Partial<EngineDeps> } = {}) {
   const store = new Store(null);
   let m = market(100);
   const calls: string[] = [];
@@ -43,7 +43,7 @@ function setup(o: { brain?: Brain; live?: Partial<LiveExec>; mode?: "paper" | "l
     position: async () => null,
     ...o.live,
   };
-  const engine = new Engine({ store, brain: o.brain ?? brain(), markets: async () => new Map([["SOL", m]]), live, agentSigner: async () => keypairSigner(agent), toPubkey: (s) => new PublicKey(s), log: () => {} });
+  const engine = new Engine({ store, brain: o.brain ?? brain(), markets: async () => new Map([["SOL", m]]), live, agentSigner: async () => keypairSigner(agent), toPubkey: (s) => new PublicKey(s), log: () => {}, ...o.deps });
   const s: StrategyRow = {
     id: "str_1", wallet: owner.toBase58(), name: "t", version: 1, specHash: "h", mode: o.mode ?? "paper", status: "stopped", createdBy: "test", createdAt: T0, updatedAt: T0, failures: 0,
     spec: { name: "t", market: "SOL", timeframe: "1m", entry: { collateral_usd: 10, leverage: 2, max_slippage_bps: 50 }, risk: { capital_usd: 100 } },
@@ -160,4 +160,81 @@ test("three failed trades pause the strategy with a plain reason; one live strat
   store.d.strategies.push(s2);
   s.status = "running";
   assert.throws(() => engine.start(s2), /already trades SOL/);
+});
+
+test("every candle close is recorded: no signal, blocked (with the signal it blocked), opened, holding", async () => {
+  let signal: "long" | null = null;
+  let gate = true;
+  const { engine, s, store } = setup({
+    brain: brain({
+      entrySignal: () => (signal ? { side: signal, reason: "Open long: test." } : { side: null, reason: "No entry: inside the range." }),
+      canEnter: () => (gate ? { ok: true, reason: "OK" } : { ok: false, reason: "Daily loss limit reached." }),
+    }),
+  });
+  engine.start(s);
+  await new Promise((r) => setTimeout(r, 5));
+  await engine.tick(T0);
+  await engine.tick(T0 + 61_000);
+  assert.equal(s.lastCheck?.outcome, "no_signal");
+  assert.equal(s.lastCheck?.reason, "No entry: inside the range.");
+  assert.equal(s.lastCheck?.candleAt, T0);
+  signal = "long";
+  gate = false;
+  await engine.tick(T0 + 121_000);
+  assert.equal(s.lastCheck?.outcome, "blocked");
+  assert.equal(s.lastCheck?.side, "long");
+  assert.match(s.lastCheck!.reason, /^Daily loss limit reached\. \(Open long: test\.\)$/);
+  assert.ok(store.d.activity.some((a) => a.text === "long signal blocked: Daily loss limit reached."));
+  gate = true;
+  await engine.tick(T0 + 181_000);
+  assert.equal(s.lastCheck?.outcome, "opened");
+  assert.ok(s.position);
+  await engine.tick(T0 + 241_000);
+  assert.equal(s.lastCheck?.outcome, "holding");
+  assert.match(s.lastCheck!.reason, /^Holding a long from \$100\.00: now \$100\.00/);
+  assert.deepEqual(s.checks!.map((c) => c.outcome), ["holding", "opened", "blocked", "no_signal"]);
+  const ins = engine.insight(s);
+  assert.equal(ins.recentChecks.length, 4);
+  assert.equal(ins.nextCheckAt! % 60_000, 0);
+});
+
+test("a candle corrected from market data re-checks a strategy the live candle didn't trigger", async () => {
+  const fetched: string[] = [];
+  const { engine, s, store } = setup({
+    brain: brain({
+      // long only when the newest finished candle closed above 105 (the market's own candle did; ours didn't)
+      entrySignal: (_s, bars) => (bars.at(-1)!.c > 105 ? { side: "long", reason: "Open long: closed above 105." } : { side: null, reason: "No entry: closed at or below 105." }),
+      recent: async (market, tf) => {
+        fetched.push(`${market}:${tf}`);
+        return [{ t: T0, o: 100, h: 106, l: 99, c: 105.5 }];
+      },
+    }),
+    deps: { correctDelayMs: 0 },
+  });
+  (s.spec as { timeframe: string }).timeframe = "5m";
+  engine.start(s);
+  await new Promise((r) => setTimeout(r, 5));
+  await engine.tick(T0);
+  await engine.tick(T0 + 300_500); // the 5m candle closes at 100 on our price
+  assert.equal(s.lastCheck?.outcome, "no_signal");
+  assert.equal(s.lastCheck?.source, "live");
+  await new Promise((r) => setTimeout(r, 10)); // the market's candle arrives
+  assert.deepEqual(fetched, ["SOL:5m"]);
+  await engine.tick(T0 + 301_500);
+  assert.equal(s.lastCheck?.outcome, "opened");
+  assert.equal(s.lastCheck?.source, "market");
+  assert.match(store.d.trades.at(-1)!.reason, /re-checked on the market's own candle/);
+});
+
+test("1-minute candles are not corrected (saves market data); no re-check without a correction", async () => {
+  let calls = 0;
+  const { engine, s } = setup({ brain: brain({ entrySignal: () => ({ side: null, reason: "No entry." }), recent: async () => (calls++, []) }), deps: { correctDelayMs: 0 } });
+  engine.start(s);
+  await new Promise((r) => setTimeout(r, 5));
+  await engine.tick(T0);
+  await engine.tick(T0 + 61_000);
+  await new Promise((r) => setTimeout(r, 10));
+  await engine.tick(T0 + 62_000);
+  assert.equal(calls, 0);
+  assert.equal(s.checks?.length, 1);
 });

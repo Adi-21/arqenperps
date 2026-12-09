@@ -7,6 +7,7 @@
 //   barExit()      exitCheck() walked through one candle, worst case first (for candles without ticks).
 //   decide()       all of the above for one closed candle.
 import { TIMEFRAME_MS, type PerpStrategySpec } from "./spec";
+import { outlookBars, outlookStats, spanText } from "./read";
 
 /** One candle. `t` = open time in ms (UTC); prices in USD. */
 export interface Bar {
@@ -20,70 +21,8 @@ export interface Bar {
 
 export type Side = "long" | "short";
 
-// ---------- indicators (arrays aligned with the input; NaN until there is enough data) ----------
-
-export function sma(values: readonly number[], n: number): number[] {
-  const out = new Array<number>(values.length).fill(NaN);
-  let sum = 0;
-  for (let i = 0; i < values.length; i++) {
-    sum += values[i]!;
-    if (i >= n) sum -= values[i - n]!;
-    if (i >= n - 1) out[i] = sum / n;
-  }
-  return out;
-}
-
-/** Exponential average, seeded with the simple average of the first n values; weight 2/(n+1). */
-export function ema(values: readonly number[], n: number): number[] {
-  const out = new Array<number>(values.length).fill(NaN);
-  if (values.length < n) return out;
-  const k = 2 / (n + 1);
-  let e = values.slice(0, n).reduce((a, b) => a + b, 0) / n;
-  out[n - 1] = e;
-  for (let i = n; i < values.length; i++) {
-    e += (values[i]! - e) * k;
-    out[i] = e;
-  }
-  return out;
-}
-
-/** Wilder's RSI: first averages are simple means of `period` changes, then (prev × (period−1) + now) / period. */
-export function rsi(values: readonly number[], period: number): number[] {
-  const out = new Array<number>(values.length).fill(NaN);
-  if (values.length <= period) return out;
-  let gain = 0;
-  let loss = 0;
-  for (let i = 1; i <= period; i++) {
-    const d = values[i]! - values[i - 1]!;
-    if (d > 0) gain += d;
-    else loss -= d;
-  }
-  gain /= period;
-  loss /= period;
-  const val = () => (loss === 0 ? (gain === 0 ? 50 : 100) : 100 - 100 / (1 + gain / loss));
-  out[period] = val();
-  for (let i = period + 1; i < values.length; i++) {
-    const d = values[i]! - values[i - 1]!;
-    gain = (gain * (period - 1) + Math.max(d, 0)) / period;
-    loss = (loss * (period - 1) + Math.max(-d, 0)) / period;
-    out[i] = val();
-  }
-  return out;
-}
-
-/** Highest of the last n values, including the current one. */
-export function highest(values: readonly number[], n: number): number[] {
-  return values.map((_, i) => (i < n - 1 ? NaN : Math.max(...values.slice(i - n + 1, i + 1))));
-}
-
-export function lowest(values: readonly number[], n: number): number[] {
-  return values.map((_, i) => (i < n - 1 ? NaN : Math.min(...values.slice(i - n + 1, i + 1))));
-}
-
-/** Percent change over n values: (now / n-ago − 1) × 100. */
-export function pctChange(values: readonly number[], n: number): number[] {
-  return values.map((v, i) => (i < n ? NaN : (v / values[i - n]! - 1) * 100));
-}
+export { sma, ema, rsi, highest, lowest, pctChange } from "./indicators";
+import { sma, ema, rsi, pctChange } from "./indicators";
 
 // ---------- formatting for reasons ----------
 
@@ -99,22 +38,32 @@ export function warmupBars(spec: PerpStrategySpec): number {
   const s = spec.signal;
   const need =
     s.type === "breakout" ? s.lookback + 1 : s.type === "ma_cross" ? s.slow + 1 : s.type === "rsi" ? s.period + 1 : s.type === "momentum" ? s.bars + 1 : 1;
-  return Math.max(need, spec.trend_filter?.ma ?? 0);
+  return Math.max(need, spec.trend_filter?.ma ?? 0, readBars(spec));
+}
+
+/** Candles the market read needs when it decides trades (outlook signal or filter); 0 if it doesn't. */
+function readBars(spec: PerpStrategySpec): number {
+  const s = spec.signal;
+  const f = spec.outlook_filter;
+  return Math.max(s.type === "outlook" ? outlookBars(s.horizon, s.sample_bars) : 0, f ? outlookBars(f.horizon, f.sample_bars) : 0);
 }
 
 /** Candles of history to load. Averages are computed over exactly this many recent candles, so backtest,
  *  practice and live get identical values whatever longer history they hold. */
 export function historyNeeded(spec: PerpStrategySpec): number {
-  return Math.min(4 * warmupBars(spec) + 20, 3_000);
+  const s = spec.signal;
+  const classic =
+    s.type === "breakout" ? s.lookback + 1 : s.type === "ma_cross" ? s.slow + 1 : s.type === "rsi" ? s.period + 1 : s.type === "momentum" ? s.bars + 1 : 1;
+  return Math.min(Math.max(4 * Math.max(classic, spec.trend_filter?.ma ?? 0) + 20, readBars(spec)), 3_000);
 }
 
 const avg = (kind: "sma" | "ema", v: readonly number[], n: number) => (kind === "ema" ? ema(v, n) : sma(v, n));
 
 /** Evaluate on a candle close. `closedBars` = finished candles, oldest first; only the last historyNeeded() are used. */
-export function entrySignal(spec: PerpStrategySpec, closedBars: readonly Bar[]): { side: Side | null; reason: string } {
+export function entrySignal(spec: PerpStrategySpec, closedBars: readonly Bar[]): { side: Side | null; reason: string; waiting?: boolean } {
   const bars = closedBars.slice(-historyNeeded(spec));
   const need = warmupBars(spec);
-  if (bars.length < need) return { side: null, reason: `Waiting for ${need} candles of history (have ${bars.length}).` };
+  if (bars.length < need) return { side: null, waiting: true, reason: `Waiting for ${need} candles of history (have ${bars.length}).` };
   const n = bars.length;
   const last = bars[n - 1]!;
   const closes = bars.map((b) => b.c);
@@ -146,6 +95,14 @@ export function entrySignal(spec: PerpStrategySpec, closedBars: readonly Bar[]):
     if (ch >= s.min_move_pct) [side, why] = ["long", `price rose ${pct(ch)} over ${s.bars} candles`];
     else if (ch <= -s.min_move_pct) [side, why] = ["short", `price fell ${pct(-ch)} over ${s.bars} candles`];
     else why = `price moved ${pct(ch)} over ${s.bars} candles, less than ${pct(s.min_move_pct)}`;
+  } else if (s.type === "outlook") {
+    const o = outlookStats(bars, s.horizon, s.sample_bars);
+    const span = spanText(spec.timeframe, s.horizon);
+    const seen = `this setup (${o.setup}) came up ${o.samples} times in the last ${s.sample_bars} candles`;
+    if (o.samples < s.min_samples) why = `${seen}, fewer than the ${s.min_samples} the read needs`;
+    else if (o.upPct >= s.min_edge_pct && o.avgMovePct > 0) [side, why] = ["long", `${seen} and the price was higher ${span} later ${pct(o.upPct)} of the time (average ${pct(o.avgMovePct)})`];
+    else if (o.downPct >= s.min_edge_pct && o.avgMovePct < 0) [side, why] = ["short", `${seen} and the price was lower ${span} later ${pct(o.downPct)} of the time (average ${pct(o.avgMovePct)})`];
+    else why = `${seen}; ${span} later it was higher ${pct(o.upPct)} and lower ${pct(o.downPct)} of the time, short of the ${pct(s.min_edge_pct)} edge`;
   } else {
     const k = Math.floor(last.t / TIMEFRAME_MS[spec.timeframe]);
     if (k % s.bars === 0) [side, why] = [spec.direction === "short" ? "short" : "long", `scheduled entry (every ${s.bars} candles)`];
@@ -160,6 +117,15 @@ export function entrySignal(spec: PerpStrategySpec, closedBars: readonly Bar[]):
     const m = avg(kind, closes, ma)[n - 1]!;
     if (side === "long" && !(last.c > m)) return { side: null, reason: `No entry: ${why}, but price is not above its ${ma}-candle average (${money(m)}).` };
     if (side === "short" && !(last.c < m)) return { side: null, reason: `No entry: ${why}, but price is not below its ${ma}-candle average (${money(m)}).` };
+  }
+  if (spec.outlook_filter) {
+    const f = spec.outlook_filter;
+    const o = outlookStats(bars, f.horizon, f.sample_bars);
+    const edge = side === "long" ? o.upPct : o.downPct;
+    const agrees = o.samples >= f.min_samples && edge >= f.min_edge_pct && (side === "long" ? o.avgMovePct > 0 : o.avgMovePct < 0);
+    const said = `${pct(edge)} of ${o.samples} similar setups went ${side === "long" ? "up" : "down"} over the next ${spanText(spec.timeframe, f.horizon)}`;
+    if (!agrees) return { side: null, reason: `No entry: ${why}, but the market read doesn't agree (${said}; needs ${pct(f.min_edge_pct)} of at least ${f.min_samples}).` };
+    why += `; the market read agrees (${said})`;
   }
   return { side, reason: `Open ${side}: ${why}.` };
 }

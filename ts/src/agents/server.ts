@@ -378,6 +378,11 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         if (out.isError) throw new UserError(out.summary);
         return out.data ?? {};
       };
+      if (url.pathname === "/v1/read" && req.method === "GET") {
+        const q = url.searchParams;
+        const horizon = Number.isFinite(Number(q.get("horizon"))) && q.get("horizon") ? Math.min(48, Math.max(1, Math.round(Number(q.get("horizon"))))) : 4;
+        return send(res, 200, { read: await toolRest("analyze_market", { market: q.get("market") ?? "SOL", timeframe: q.get("timeframe") ?? "15m", horizon }) }, cors);
+      }
       if (url.pathname === "/v1/backtest" && req.method === "POST") {
         const b = (await readJson(req)) as { spec?: unknown; days?: number };
         const days = Number.isFinite(Number(b.days)) ? Math.min(30, Math.max(1, Math.round(Number(b.days)))) : 7; // default 7, clamped 1–30

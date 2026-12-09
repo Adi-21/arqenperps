@@ -134,6 +134,23 @@ export const CATALOG: readonly CatalogItem[] = [
     },
   },
   {
+    id: "sol-read-perps",
+    name: "SOL Trend + Read (perps)",
+    tagline: "SOL's 15-minute average crosses, taken only when the market read agrees, 3x.",
+    description: "Long when the 9-candle average crosses above the 21-candle one, short when it crosses below, but only when at least 55% of similar past setups moved the same way over the next hour. Fewer trades than the plain cross. 3x, stop −2%, take profit +4%. Real-money ready: approve limits on chain.",
+    category: "perps",
+    risk: "balanced",
+    needsToken: false,
+    spec: {
+      name: "SOL Trend + Read", market: "SOL", timeframe: "15m", direction: "both",
+      signal: { type: "ma_cross", fast: 9, slow: 21, kind: "ema" },
+      outlook_filter: { horizon: 4, min_edge_pct: 55 },
+      entry: { collateral_usd: 20, leverage: 3, max_slippage_bps: 20 },
+      exits: { stop_loss_pct: 2, take_profit_pct: 4 },
+      risk: { capital_usd: 200, daily_loss_limit_usd: 40, cooldown_minutes: 30 },
+    },
+  },
+  {
     id: "btc-trend-perps",
     name: "BTC Trend (perps)",
     tagline: "Follows BTC's hourly trend both ways at 2x, real money on Arqen.",

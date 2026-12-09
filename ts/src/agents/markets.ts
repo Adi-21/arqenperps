@@ -1,6 +1,6 @@
 // Arqen perps markets as the agents see them: one market per symbol (the deepest unpaused pool in the configured
 // collateral), refreshed from chain. The market list is re-scanned every minute; prices are one batched read per tick.
-import { PublicKey, type Connection } from "@solana/web3.js";
+import { PublicKey, SYSVAR_CLOCK_PUBKEY, type Connection } from "@solana/web3.js";
 import { TOKENS } from "../arqen-markets";
 import { decode, fetchMarkets, scaledToUsdSafe, type Market } from "./chain-util";
 import type { MarketState } from "./engine";
@@ -33,15 +33,18 @@ export class Markets {
   /** Fresh market + feed state for every symbol. */
   async snapshot(): Promise<Map<string, MarketState>> {
     if (!this.list.length || Date.now() - this.scannedAt > RESCAN_MS) await this.rescan();
-    const keys = this.list.flatMap((x) => [x.address, x.feed]);
-    const infos = keys.length ? await this.conn.getMultipleAccountsInfo(keys, "confirmed") : [];
+    // the chain's clock comes in the same read: price age is measured on the clock the program checks
+    const keys = [...this.list.flatMap((x) => [x.address, x.feed]), SYSVAR_CLOCK_PUBKEY];
+    const infos = this.list.length ? await this.conn.getMultipleAccountsInfo(keys, "confirmed") : [];
+    const clock = infos.at(-1);
+    const chainTs = clock && clock.data.length >= 40 ? Number(clock.data.readBigInt64LE(32)) : undefined;
     const out = new Map<string, MarketState>();
     this.list.forEach((x, i) => {
       const mi = infos[2 * i];
       const fi = infos[2 * i + 1];
       if (!mi || !fi) return;
       const market = decode.market(mi.data);
-      out.set(x.symbol, { symbol: x.symbol, address: x.address, market, feed: decode.feed(fi.data) });
+      out.set(x.symbol, { symbol: x.symbol, address: x.address, market, feed: decode.feed(fi.data), chainTs });
     });
     return out;
   }
@@ -55,7 +58,8 @@ export class Markets {
       address: m.address.toBase58(),
       priceUsd: scaledToUsdSafe(m.feed.price),
       averagePriceUsd: scaledToUsdSafe(m.feed.ema),
-      priceAgeSeconds: Math.max(0, Math.floor(Date.now() / 1000) - Number(m.feed.publishTs)),
+      // seconds since the last price update, on the chain's own clock (the one the program's freshness check uses)
+      priceAgeSeconds: Math.max(0, (m.chainTs ?? Math.floor(Date.now() / 1000)) - Number(m.feed.publishTs)),
       maxLeverage: maxLev,
       tradingFeePct: k.tradingFeeBps / 100,
       borrowPctPerHour: k.borrowBpsPerHour / 100,
