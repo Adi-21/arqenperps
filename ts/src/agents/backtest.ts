@@ -41,8 +41,8 @@ export interface BacktestResult {
   feesUsd: number;
   borrowUsd: number;
   liquidations: number;
-  /** Entries the risk rules stopped. */
-  blocked: { dailyLoss: number; cooldown: number; capital: number };
+  /** Entries the risk rules stopped (rules = trading hours or a rest after losses). */
+  blocked: { dailyLoss: number; cooldown: number; capital: number; rules: number };
   bars: number;
   /** First candle's open time and last candle's close time (ms). */
   from: number;
@@ -94,14 +94,15 @@ export function backtest(spec: PerpStrategySpec, bars: readonly Bar[], params: M
   let pending: { side: Side; reason: string } | null = null;
   const dayPnl = new Map<number, number>();
   let lastLossAt: number | null = null;
+  let lossStreak = 0;
   const trades: Trade[] = [];
   const equity: { t: number; equity: number }[] = [];
-  const blocked = { dailyLoss: 0, cooldown: 0, capital: 0 };
+  const blocked = { dailyLoss: 0, cooldown: 0, capital: 0, rules: 0 };
   let feesUsd = 0;
   let borrowUsd = 0;
   let liquidations = 0;
 
-  const risk = (t: number) => ({ dayPnlUsd: dayPnl.get(utcDay(t)) ?? 0, lastLossAt });
+  const risk = (t: number) => ({ dayPnlUsd: dayPnl.get(utcDay(t)) ?? 0, lastLossAt, lossStreak });
 
   /** Close the whole position (the program has no partial close). `candleT` = open time of the candle it
    *  happened in, which decides the UTC day the profit or loss counts toward. */
@@ -123,6 +124,7 @@ export function backtest(spec: PerpStrategySpec, bars: readonly Bar[], params: M
     const day = utcDay(candleT);
     dayPnl.set(day, (dayPnl.get(day) ?? 0) + net);
     if (net < 0) lastLossAt = t;
+    lossStreak = net < 0 ? lossStreak + 1 : 0;
     trades.push({
       side: p.side,
       entryTime: p.openedAt,
@@ -200,7 +202,8 @@ export function backtest(spec: PerpStrategySpec, bars: readonly Bar[], params: M
       if (sig.side) {
         if (gate.ok) pending = { side: sig.side, reason: sig.reason };
         else if (gate.reason.startsWith("Daily")) blocked.dailyLoss++;
-        else blocked.cooldown++;
+        else if (gate.reason.startsWith("Cooling")) blocked.cooldown++;
+        else blocked.rules++; // trading hours, rest after losses
       }
     }
 

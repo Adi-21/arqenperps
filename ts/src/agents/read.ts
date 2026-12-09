@@ -144,6 +144,22 @@ function atrSeries(bars: readonly Bar[], n = 14): number[] {
   return out;
 }
 
+/** Candles the volatility state looks at (ATR warm-up + its 200-candle comparison). */
+export const VOL_BARS = 240;
+
+/** How wild the market is now: the newest candle's ATR(14) as % of price, ranked against the last 200.
+ *  Uses exactly the last VOL_BARS candles, so the backtest and live trading get the same answer. */
+export function volatilityState(bars: readonly Bar[]): { state: "quiet" | "normal" | "wild"; atrPct: number; rank: number } | null {
+  const w = bars.slice(-VOL_BARS);
+  if (w.length < 40) return null;
+  const atr = atrSeries(w);
+  const pcts = atr.map((a, k) => (a / w[k]!.c) * 100).filter((x) => Number.isFinite(x));
+  const atrPct = pcts.at(-1);
+  if (atrPct === undefined) return null;
+  const rank = pctRank(pcts.slice(-200), atrPct);
+  return { state: rank < 0.3 ? "quiet" : rank > 0.8 ? "wild" : "normal", atrPct: Math.round(atrPct * 1000) / 1000, rank };
+}
+
 function bandWidth(close: readonly number[], i: number, n = 20): number {
   if (i < n - 1) return NaN;
   const w = close.slice(i - n + 1, i + 1);
@@ -269,11 +285,8 @@ export function marketRead(market: string, timeframe: Tf, bars: readonly Bar[], 
   const momentum: MarketRead["momentum"] = { rsi: r, dir: mdir, text: `RSI ${r} (${zone}); momentum is ${mdir === "rising" ? "picking up" : "fading"}.` };
 
   const atr = atrSeries(all);
-  const atrPcts = atr.map((a, k) => (a / all[k]!.c) * 100).filter((x) => Number.isFinite(x));
-  const atrPct = Math.round(((atr[i] ?? 0) / price) * 100 * 1000) / 1000;
-  const recent = atrPcts.slice(-200);
-  const rank = pctRank(recent, atrPct);
-  const state = rank < 0.3 ? "quiet" : rank > 0.8 ? "wild" : "normal";
+  const vs = volatilityState(all) ?? { state: "normal" as const, atrPct: Math.round(((atr[i] ?? 0) / price) * 100 * 1000) / 1000, rank: 0.5 };
+  const { state, atrPct } = vs;
   const widths = all.map((_, k) => bandWidth(f.close, k)).filter((x) => Number.isFinite(x)).slice(-120);
   const squeeze = widths.length >= 40 && pctRank(widths, widths.at(-1)!) <= 0.15;
   const volatility: MarketRead["volatility"] = {

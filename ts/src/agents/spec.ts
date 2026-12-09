@@ -94,6 +94,10 @@ export const PerpStrategySpecObject = z
     trend_filter: z.object({ ma: int("Trend average", 2, 500, " candles"), kind: MaKind.default("sma") }).strict().optional(),
     /** Only enters when the market read agrees with the signal's side (any signal type). */
     outlook_filter: z.object(OutlookFields(55)).strict().optional(),
+    /** Only opens new trades in these UTC hours: [from_utc, to_utc); from > to wraps past midnight. */
+    entry_hours: z.object({ from_utc: int("Start hour", 0, 23), to_utc: int("End hour", 1, 24) }).strict().optional(),
+    /** Skips new trades while candles move more than in 80% of the last 200 (a wild market). */
+    skip_wild: z.boolean({ invalid_type_error: "Skip wild markets must be true or false." }).optional(),
     entry: z
       .object({
         collateral_usd: num("Collateral", 1, 1_000_000, " USDC"),
@@ -110,6 +114,10 @@ export const PerpStrategySpecObject = z
         /** Closes when price gives back this much from its best level since entry. */
         trailing_stop_pct: num("Trailing stop", 0.1, 90, "%").optional(),
         max_hold_minutes: int("Max hold", 1, 43_200, " minutes").optional(),
+        /** Once the price has moved this much in the trade's favour, the stop moves to the entry price… */
+        breakeven_after_pct: num("Break-even trigger", 0.1, 50, "%").optional(),
+        /** …plus this much profit locked in (0 = exactly the entry price). */
+        breakeven_lock_pct: num("Locked profit", 0, 20, "%").optional(),
       })
       .strict(),
     risk: z
@@ -118,6 +126,10 @@ export const PerpStrategySpecObject = z
         max_open_positions: z.literal(1, { errorMap: () => ({ message: "Only one open trade per market is allowed." }) }).default(1),
         daily_loss_limit_usd: num("Daily loss limit", 1, 10_000_000, " USDC"),
         cooldown_minutes: int("Cooldown", 0, 10_080, " minutes").default(0),
+        /** After this many losing trades in a row, rest before the next one… */
+        rest_after_losses: int("Losses before a rest", 1, 10).optional(),
+        /** …for this long (default 60 minutes). */
+        rest_minutes: int("Rest", 5, 1_440, " minutes").optional(),
       })
       .strict(),
   })
@@ -147,6 +159,14 @@ export function specProblems(s: z.infer<typeof PerpStrategySpecObject>, params: 
     out.push({ path: ["signal", "fast"], message: "The fast average must be shorter than the slow one." });
   if (s.signal.type === "rsi" && s.signal.below >= s.signal.above)
     out.push({ path: ["signal", "below"], message: "The RSI buy level must be below the RSI sell level." });
+  if (s.exits.breakeven_lock_pct !== undefined && s.exits.breakeven_after_pct === undefined)
+    out.push({ path: ["exits", "breakeven_lock_pct"], message: "Locked profit needs a break-even trigger." });
+  if (s.exits.breakeven_after_pct !== undefined && (s.exits.breakeven_lock_pct ?? 0) >= s.exits.breakeven_after_pct)
+    out.push({ path: ["exits", "breakeven_lock_pct"], message: "The locked profit must be smaller than the move that triggers the break-even stop." });
+  if (s.entry_hours && s.entry_hours.from_utc === s.entry_hours.to_utc % 24)
+    out.push({ path: ["entry_hours"], message: "The start and end hour must be different." });
+  if (s.risk.rest_minutes !== undefined && s.risk.rest_after_losses === undefined)
+    out.push({ path: ["risk", "rest_minutes"], message: "A rest needs the number of losses that starts it." });
   if (s.signal.type === "every" && s.direction === "both")
     out.push({ path: ["direction"], message: "A repeating entry needs one direction: long or short." });
   return out;
@@ -180,6 +200,14 @@ const LABELS: Record<string, string> = {
   min_samples: "Read samples",
   sample_bars: "Read history",
   outlook_filter: "Market read filter",
+  breakeven_after_pct: "Break-even trigger",
+  breakeven_lock_pct: "Locked profit",
+  entry_hours: "Trading hours",
+  from_utc: "Start hour",
+  to_utc: "End hour",
+  skip_wild: "Skip wild markets",
+  rest_after_losses: "Losses before a rest",
+  rest_minutes: "Rest",
 };
 
 /** Zod issues → plain sentences a trader can act on. */

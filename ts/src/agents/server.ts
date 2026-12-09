@@ -26,7 +26,8 @@ import type { Auth } from "./auth";
 import type { AgentKeys } from "./keys";
 import { OAuth, type OAuthResult } from "./oauth";
 import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
-import { runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
+import { addTweak, approveTweak, removeTweak, runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
+import { TweakInput } from "./tweaks";
 import { CATALOG } from "./catalog";
 import { scanTokens, searchToken, type ScanList, type ScanVenue, type TokenView } from "./tokens";
 
@@ -322,7 +323,7 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         const b = (await readJson(req, 16_000)) as { request?: unknown; approve?: unknown };
         return send(res, 200, oauth.decision(wallet, b.request, b.approve), cors);
       }
-      const who: Caller = { wallet, source: "Arqen app", scopes: ALL_SCOPES };
+      const who: Caller = { wallet, source: "Arqen app", scopes: ALL_SCOPES, owner: true };
       const parts = url.pathname.split("/").filter(Boolean); // v1, x, id, action
 
       if (url.pathname === "/v1/me" && req.method === "GET") {
@@ -403,6 +404,37 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         if (req.method === "POST" && parts[3] === "request-live") {
           const b = (await readJson(req)) as Record<string, unknown>;
           return send(res, 200, await toolRest("request_live_trading", { ...b, strategy_id: s.id }), cors);
+        }
+        // changes while it runs, the cash-out goal, close one trade (the owner: applied at once)
+        if (parts[3] === "tweaks") {
+          const strategyNow = async () => (await runTool(ctx, who, TOOLS.find((t) => t.name === "get_strategy")!, { strategy_id: s.id })).data ?? {};
+          if (req.method === "POST" && !parts[4]) {
+            // accepts {kind, ...fields} or {kind, params: {...fields}}
+            const raw = (await readJson(req)) as Record<string, unknown> | null;
+            const p = raw?.params;
+            const body = raw && p && typeof p === "object" && !Array.isArray(p) ? { kind: raw.kind, ...(p as Record<string, unknown>) } : raw;
+            const parsed = TweakInput.safeParse(body);
+            if (!parsed.success) return send(res, 400, { error: parsed.error.issues.map((i) => i.message).join(" ") }, cors);
+            addTweak(ctx, who, s, parsed.data);
+            return send(res, 200, { strategy: await strategyNow() }, cors);
+          }
+          if (req.method === "DELETE" && parts[4] && !parts[5]) {
+            removeTweak(ctx, who, s, parts[4]);
+            return send(res, 200, { strategy: await strategyNow() }, cors);
+          }
+          if (req.method === "POST" && parts[4] && parts[5] === "approve") {
+            approveTweak(ctx, who, s, parts[4]);
+            return send(res, 200, { strategy: await strategyNow() }, cors);
+          }
+        }
+        if (req.method === "PUT" && parts[3] === "goal") {
+          const b = (await readJson(req)) as { take_home_usd?: number | null; floor_usd?: number | null };
+          return send(res, 200, { strategy: await toolRest("set_goal", { strategy_id: s.id, take_home_usd: b.take_home_usd ?? null, floor_usd: b.floor_usd ?? null }) }, cors);
+        }
+        if (req.method === "POST" && parts[3] === "close-trade") {
+          const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "close_trade")!, { strategy_id: s.id });
+          if (out.isError) throw new UserError(out.summary);
+          return send(res, 200, { message: out.summary, strategy: out.data ?? {} }, cors);
         }
         if (req.method === "PUT" && !parts[3]) {
           const b = (await readJson(req)) as { spec?: unknown };

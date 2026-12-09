@@ -7,7 +7,7 @@
 //   barExit()      exitCheck() walked through one candle, worst case first (for candles without ticks).
 //   decide()       all of the above for one closed candle.
 import { TIMEFRAME_MS, type PerpStrategySpec } from "./spec";
-import { outlookBars, outlookStats, spanText } from "./read";
+import { outlookBars, outlookStats, spanText, VOL_BARS, volatilityState } from "./read";
 
 /** One candle. `t` = open time in ms (UTC); prices in USD. */
 export interface Bar {
@@ -38,7 +38,7 @@ export function warmupBars(spec: PerpStrategySpec): number {
   const s = spec.signal;
   const need =
     s.type === "breakout" ? s.lookback + 1 : s.type === "ma_cross" ? s.slow + 1 : s.type === "rsi" ? s.period + 1 : s.type === "momentum" ? s.bars + 1 : 1;
-  return Math.max(need, spec.trend_filter?.ma ?? 0, readBars(spec));
+  return Math.max(need, spec.trend_filter?.ma ?? 0, readBars(spec), spec.skip_wild ? 60 : 0);
 }
 
 /** Candles the market read needs when it decides trades (outlook signal or filter); 0 if it doesn't. */
@@ -54,7 +54,7 @@ export function historyNeeded(spec: PerpStrategySpec): number {
   const s = spec.signal;
   const classic =
     s.type === "breakout" ? s.lookback + 1 : s.type === "ma_cross" ? s.slow + 1 : s.type === "rsi" ? s.period + 1 : s.type === "momentum" ? s.bars + 1 : 1;
-  return Math.min(Math.max(4 * Math.max(classic, spec.trend_filter?.ma ?? 0) + 20, readBars(spec)), 3_000);
+  return Math.min(Math.max(4 * Math.max(classic, spec.trend_filter?.ma ?? 0) + 20, readBars(spec), spec.skip_wild ? VOL_BARS : 0), 3_000);
 }
 
 const avg = (kind: "sma" | "ema", v: readonly number[], n: number) => (kind === "ema" ? ema(v, n) : sma(v, n));
@@ -112,6 +112,10 @@ export function entrySignal(spec: PerpStrategySpec, closedBars: readonly Bar[]):
   if (!side) return { side: null, reason: `No entry: ${why}.` };
   if (spec.direction !== "both" && side !== spec.direction)
     return { side: null, reason: `No entry: ${why}, but this strategy only goes ${spec.direction}.` };
+  if (spec.skip_wild) {
+    const v = volatilityState(bars);
+    if (v?.state === "wild") return { side: null, reason: `No entry: ${why}, but the market is wild right now (candles move about ${v.atrPct.toFixed(2)}%, more than in ${Math.round(v.rank * 100)}% of the last 200).` };
+  }
   if (spec.trend_filter) {
     const { ma, kind } = spec.trend_filter;
     const m = avg(kind, closes, ma)[n - 1]!;
@@ -143,7 +147,7 @@ export interface PositionState {
   troughPrice: number;
 }
 
-export type ExitKind = "stop_loss" | "trailing_stop" | "take_profit" | "max_hold";
+export type ExitKind = "stop_loss" | "breakeven_stop" | "trailing_stop" | "take_profit" | "max_hold";
 
 export interface ExitCheck {
   close: boolean;
@@ -153,13 +157,36 @@ export interface ExitCheck {
   level?: number;
 }
 
-/** Evaluate on every price tick. Order: stop-loss, trailing stop, take-profit, max hold. */
+/** The stop right now: the stop-loss, or the break-even stop once the price has moved far enough in the trade's
+ *  favour (it only ever moves the stop toward the trade). `price` counts as seen. */
+export function stopLevel(spec: PerpStrategySpec, pos: PositionState, price?: number): { level: number; kind: "stop_loss" | "breakeven_stop" } {
+  const long = pos.side === "long";
+  const x = spec.exits;
+  const level = pos.entryPrice * (long ? 1 - x.stop_loss_pct / 100 : 1 + x.stop_loss_pct / 100);
+  if (x.breakeven_after_pct === undefined) return { level, kind: "stop_loss" };
+  const best = long ? Math.max(pos.peakPrice, price ?? -Infinity) : Math.min(pos.troughPrice, price ?? Infinity);
+  const moved = long ? (best / pos.entryPrice - 1) * 100 : (1 - best / pos.entryPrice) * 100;
+  if (moved < x.breakeven_after_pct - 1e-9) return { level, kind: "stop_loss" };
+  const lock = x.breakeven_lock_pct ?? 0;
+  const be = pos.entryPrice * (long ? 1 + lock / 100 : 1 - lock / 100);
+  return (long ? be > level : be < level) ? { level: be, kind: "breakeven_stop" } : { level, kind: "stop_loss" };
+}
+
+/** Evaluate on every price tick. Order: stop-loss (or break-even stop), trailing stop, take-profit, max hold. */
 export function exitCheck(spec: PerpStrategySpec, pos: PositionState, price: number, nowMs: number): ExitCheck {
   const long = pos.side === "long";
   const x = spec.exits;
-  const stop = pos.entryPrice * (long ? 1 - x.stop_loss_pct / 100 : 1 + x.stop_loss_pct / 100);
+  const st = stopLevel(spec, pos);
+  const stop = st.level;
   if (long ? price <= stop : price >= stop)
-    return { close: true, kind: "stop_loss", level: stop, reason: `Stop-loss: price ${money(price)} moved ${pct(x.stop_loss_pct)} against the entry ${money(pos.entryPrice)}.` };
+    return st.kind === "breakeven_stop"
+      ? {
+          close: true, kind: "breakeven_stop", level: stop,
+          reason: (x.breakeven_lock_pct ?? 0) > 0
+            ? `Profit lock: price ${money(price)} fell back to ${money(stop)} (entry ${money(pos.entryPrice)} + ${pct(x.breakeven_lock_pct!)}) after moving ${pct(x.breakeven_after_pct!)} in the trade's favour.`
+            : `Break-even stop: price ${money(price)} came back to the entry ${money(pos.entryPrice)} after moving ${pct(x.breakeven_after_pct!)} in the trade's favour.`,
+        }
+      : { close: true, kind: "stop_loss", level: stop, reason: `Stop-loss: price ${money(price)} moved ${pct(x.stop_loss_pct)} against the entry ${money(pos.entryPrice)}.` };
   if (x.trailing_stop_pct !== undefined) {
     const best = long ? Math.max(pos.peakPrice, price) : Math.min(pos.troughPrice, price);
     const trail = best * (long ? 1 - x.trailing_stop_pct / 100 : 1 + x.trailing_stop_pct / 100);
@@ -222,7 +249,11 @@ export interface RiskState {
   dayPnlUsd: number;
   /** When the last losing trade closed (ms), if any. */
   lastLossAt: number | null;
+  /** Losing trades in a row (0 after a win). */
+  lossStreak?: number;
 }
+
+const hh = (h: number) => `${String(h % 24).padStart(2, "0")}:00`;
 
 export const utcDay = (ms: number) => Math.floor(ms / 86_400_000);
 
@@ -233,6 +264,17 @@ export function canEnter(spec: PerpStrategySpec, risk: RiskState, nowMs: number)
   const cd = spec.risk.cooldown_minutes * 60_000;
   if (cd > 0 && risk.lastLossAt !== null && nowMs < risk.lastLossAt + cd)
     return { ok: false, reason: `Cooling down after a loss until ${hhmm(risk.lastLossAt + cd)} UTC.` };
+  const n = spec.risk.rest_after_losses;
+  if (n !== undefined && (risk.lossStreak ?? 0) >= n && risk.lastLossAt !== null) {
+    const until = risk.lastLossAt + (spec.risk.rest_minutes ?? 60) * 60_000;
+    if (nowMs < until) return { ok: false, reason: `Resting after ${risk.lossStreak} losing trades in a row until ${hhmm(until)} UTC.` };
+  }
+  const h = spec.entry_hours;
+  if (h) {
+    const hr = new Date(nowMs).getUTCHours();
+    const inside = h.from_utc < h.to_utc ? hr >= h.from_utc && hr < h.to_utc : hr >= h.from_utc || hr < h.to_utc;
+    if (!inside) return { ok: false, reason: `Outside your trading hours (${hh(h.from_utc)}–${hh(h.to_utc)} UTC).` };
+  }
   return { ok: true, reason: "OK" };
 }
 

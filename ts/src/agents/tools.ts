@@ -5,7 +5,8 @@
 import { z, type ZodRawShape } from "zod";
 import { createHash } from "node:crypto";
 import { newId, UserError, type LiveRequest, type Scope, type Store, type StrategyRow } from "./store";
-import { isArqenMarket } from "./spec";
+import { isArqenMarket, type PerpStrategySpec } from "./spec";
+import { applyTweaks, describeTweak, effectOf, isRiskier, paramsOf, TweakInput, type Tweak } from "./tweaks";
 import { scanner, searchToken } from "./tokens";
 
 /** What the tools need from the strategy code (spec, plain English, backtest) and the chain. */
@@ -32,12 +33,21 @@ export interface ToolCtx {
     view?(s: StrategyRow): Record<string, unknown> | null;
     /** The engine's last decisions, next check time and market read for a strategy. */
     insight?(s: StrategyRow): Record<string, unknown>;
+    /** What it trades now: saved rules + active changes. */
+    specOf?(s: StrategyRow): unknown;
+    /** Its money if everything closed now, after every fee. */
+    money?(s: StrategyRow): { nowUsd: number } & object;
+    /** Close the open trade; the strategy keeps running. */
+    closeNow?(s: StrategyRow, by: string): Promise<string>;
+    /** Add a line to the strategy's change log. */
+    change?(s: StrategyRow, by: string, text: string): void;
   };
   /** The owner's agent address, or null before the first live approval. */
   agentOf(wallet: string): string | null;
 }
 
-export interface Caller { wallet: string; source: string; scopes: readonly Scope[] }
+/** `owner` = the signed-in owner in the Arqen app (an AI tool never is). */
+export interface Caller { wallet: string; source: string; scopes: readonly Scope[]; owner?: boolean }
 export interface ToolOut { summary: string; data?: Record<string, unknown>; isError?: boolean }
 export interface Tool<S extends ZodRawShape = ZodRawShape> {
   name: string;
@@ -52,9 +62,13 @@ export interface Tool<S extends ZodRawShape = ZodRawShape> {
 export const specHash = (spec: unknown) => createHash("sha256").update(JSON.stringify(spec)).digest("hex").slice(0, 16);
 const MAX_TRADES_SHOWN = 25;
 const tool = <S extends ZodRawShape>(t: Tool<S>) => t as unknown as Tool;
+const effective = (ctx: ToolCtx, s: StrategyRow) => (ctx.engine.specOf ? ctx.engine.specOf(s) : s.spec);
 const view = (s: StrategyRow, ctx: ToolCtx) => ({
   id: s.id, name: s.name, version: s.version, mode: s.mode, status: s.status, pausedReason: s.pausedReason ?? null,
-  rules: ctx.core.describe(s.spec), spec: s.spec, position: ctx.engine.view ? ctx.engine.view(s) : (s.position ?? null), paper: s.paper ?? null,
+  rules: ctx.core.describe(effective(ctx, s)), spec: s.spec, effectiveSpec: effective(ctx, s),
+  tweaks: (s.tweaks ?? []).filter((t) => t.status === "active"), pendingTweaks: (s.tweaks ?? []).filter((t) => t.status === "pending"),
+  goal: s.goal ?? null, money: ctx.engine.money ? ctx.engine.money(s) : null, payout: s.payout ?? null, changes: s.changes ?? [],
+  position: ctx.engine.view ? ctx.engine.view(s) : (s.position ?? null), paper: s.paper ?? null,
   liveRequest: s.liveRequest ? { status: s.liveRequest.status, caps: s.liveRequest.caps, requestedBy: s.liveRequest.requestedBy } : null,
   ...(ctx.engine.insight ? ctx.engine.insight(s) : { lastCheck: s.lastCheck ?? null, recentChecks: s.checks ?? [], nextCheckAt: null, read: null }),
 });
@@ -63,6 +77,94 @@ const tradesOf = (ctx: ToolCtx, wallet: string, id?: string) =>
 
 const SpecArg = { spec: z.record(z.unknown()).describe("A perps strategy spec. See list_presets for the exact format.") };
 const IdArg = { strategy_id: z.string().describe("Strategy id from list_strategies") };
+
+const logChange = (ctx: ToolCtx, s: StrategyRow, by: string, text: string) => {
+  if (ctx.engine.change) ctx.engine.change(s, by, text);
+  else s.changes = [{ at: Date.now(), by, text }, ...(s.changes ?? [])].slice(0, 50);
+  ctx.store.log(s.wallet, by, `${s.name}: ${text}`);
+};
+
+/** Checks saved rules + these tweaks; returns the effective spec or the problems in plain words. */
+function checkMix(ctx: ToolCtx, s: StrategyRow, tweaks: Tweak[]): { ok: true; spec: PerpStrategySpec } | { ok: false; errors: string[] } {
+  const p = ctx.core.parseSpec(applyTweaks(s.spec as PerpStrategySpec, tweaks));
+  return p.ok ? { ok: true, spec: p.spec as unknown as PerpStrategySpec } : p;
+}
+
+/** The approved per-trade limit of a real-money strategy, if any. */
+const perTradeCap = (s: StrategyRow) => (s.mode === "live" && s.liveRequest?.status === "approved" ? s.liveRequest.caps.perTradeUsd : null);
+
+/** Add (or replace, same kind) a change on a strategy. The owner's apply at once; an AI tool's riskier change on real
+ *  money waits for the owner. */
+export function addTweak(ctx: ToolCtx, who: Caller, s: StrategyRow, input: TweakInput, now = Date.now()): { tweak: Tweak; pending: boolean } {
+  if (s.status === "ended") throw new UserError("This strategy has ended. Save it again to change it.");
+  const spec = s.spec as PerpStrategySpec;
+  if (input.kind === "close_by" && !(input.at > now + 30_000 && input.at <= now + 7 * 86_400_000)) throw new UserError("Pick a stop time between a minute and 7 days from now.");
+  if (input.kind === "size") {
+    if (input.collateral_usd > spec.risk.capital_usd) throw new UserError(`Size per trade ($${input.collateral_usd}) can't be more than the strategy's capital ($${spec.risk.capital_usd}).`);
+    const cap = perTradeCap(s);
+    if (cap !== null && input.collateral_usd > cap) throw new UserError(`Size per trade ($${input.collateral_usd}) is above the $${cap} per trade you signed. Approve higher limits in the Arqen app first.`);
+  }
+  if (input.kind === "hours" && input.from_utc === input.to_utc % 24) throw new UserError("The start and end hour must be different.");
+  const { label, detail } = describeTweak(input);
+  const active = (s.tweaks ?? []).filter((t) => t.status === "active");
+  const next: Tweak[] = [...active.filter((t) => t.kind !== input.kind)];
+  const tweak: Tweak = { id: newId("twk"), kind: input.kind, params: paramsOf(input), label, detail, addedAt: now, addedBy: who.source, status: "active", effect: effectOf(input.kind), safer: true };
+  const before = checkMix(ctx, s, active);
+  const after = checkMix(ctx, s, [tweak, ...next]);
+  if (!after.ok) throw new UserError(after.errors.join(" "));
+  tweak.safer = input.kind === "close_by" || (before.ok && !isRiskier(before.spec, after.spec));
+  const pending = !who.owner && s.mode === "live" && !tweak.safer;
+  if (pending) {
+    tweak.status = "pending";
+    s.tweaks = [tweak, ...(s.tweaks ?? []).filter((t) => !(t.status === "pending" && t.kind === input.kind))];
+    logChange(ctx, s, who.source, `asked for "${label}" (riskier on real money: waiting for your approval in the Arqen app)`);
+  } else {
+    s.tweaks = [tweak, ...(s.tweaks ?? []).filter((t) => t.kind !== input.kind || t.status === "pending")];
+    s.tweakVersion = (s.tweakVersion ?? 0) + 1;
+    logChange(ctx, s, who.source, `added "${label}" (${tweak.effect === "now" ? "applies to the open trade now" : "applies from the next entry"})`);
+  }
+  s.updatedAt = now;
+  ctx.store.save();
+  return { tweak, pending };
+}
+
+export function removeTweak(ctx: ToolCtx, who: Caller, s: StrategyRow, id: string): Tweak {
+  const t = (s.tweaks ?? []).find((x) => x.id === id);
+  if (!t) throw new UserError("That change isn't on this strategy any more.");
+  const rest = (s.tweaks ?? []).filter((x) => x !== t);
+  if (t.status === "active") {
+    const before = checkMix(ctx, s, (s.tweaks ?? []).filter((x) => x.status === "active"));
+    const after = checkMix(ctx, s, rest.filter((x) => x.status === "active"));
+    if (!after.ok) throw new UserError(`Removing "${t.label}" would break the rules: ${after.errors.join(" ")}`);
+    const riskier = t.kind === "close_by" || (before.ok && isRiskier(before.spec, after.spec));
+    if (!who.owner && s.mode === "live" && riskier) throw new UserError(`Removing "${t.label}" makes this real-money strategy riskier. The owner can remove it in the Arqen app.`);
+    s.tweakVersion = (s.tweakVersion ?? 0) + 1;
+  }
+  s.tweaks = rest;
+  s.updatedAt = Date.now();
+  logChange(ctx, s, who.source, t.status === "pending" ? `dismissed "${t.label}"` : `removed "${t.label}" (back to the saved rule)`);
+  ctx.store.save();
+  return t;
+}
+
+/** The owner approves a change an AI tool asked for. */
+export function approveTweak(ctx: ToolCtx, who: Caller, s: StrategyRow, id: string): Tweak {
+  if (!who.owner) throw new UserError("Only the owner can approve this, in the Arqen app.");
+  const t = (s.tweaks ?? []).find((x) => x.id === id && x.status === "pending");
+  if (!t) throw new UserError("That request isn't waiting any more.");
+  const active = (s.tweaks ?? []).filter((x) => x.status === "active" && x.kind !== t.kind);
+  const after = checkMix(ctx, s, [{ ...t, status: "active" }, ...active]);
+  if (!after.ok) throw new UserError(after.errors.join(" "));
+  t.status = "active";
+  t.addedAt = Date.now();
+  s.tweaks = (s.tweaks ?? []).filter((x) => x === t || x.kind !== t.kind || x.status === "pending");
+  s.tweakVersion = (s.tweakVersion ?? 0) + 1;
+  logChange(ctx, s, who.source, `approved "${t.label}" from ${t.addedBy}`);
+  ctx.store.save();
+  return t;
+}
+
+const TweakArg = { ...{ strategy_id: z.string().describe("Strategy id from list_strategies") }, tweak: TweakInput.describe("The change, e.g. {kind:'breakeven', after_pct:1} or {kind:'read_agrees'}") };
 
 export const TOOLS: Tool[] = [
   tool({
@@ -208,6 +310,11 @@ export const TOOLS: Tool[] = [
       if (s.status === "running") throw new UserError("Pause the strategy before changing its rules.");
       const p = ctx.core.parseSpec(a.spec);
       if (!p.ok) return { summary: `Not valid yet:\n- ${p.errors.join("\n- ")}`, isError: true };
+      const active = (s.tweaks ?? []).filter((t) => t.status === "active");
+      if (active.length) {
+        const mix = ctx.core.parseSpec(applyTweaks(p.spec as unknown as PerpStrategySpec, active));
+        if (!mix.ok) return { summary: `These rules don't fit the changes on this strategy (${active.map((t) => t.label).join(", ")}). Remove those changes first:\n- ${mix.errors.join("\n- ")}`, isError: true };
+      }
       Object.assign(s, { spec: p.spec, name: p.spec.name, version: s.version + 1, specHash: specHash(p.spec), updatedAt: Date.now() });
       if (s.liveRequest?.status === "pending") s.liveRequest.status = "stale";
       ctx.store.log(who.wallet, who.source, `updated strategy ${s.name} to v${s.version}`);
@@ -257,6 +364,70 @@ export const TOOLS: Tool[] = [
       s.liveRequest = req;
       ctx.store.log(who.wallet, who.source, `requested live trading for ${s.name} (≤$${a.per_trade_usd}/trade, ≤$${a.per_day_usd}/day, ${lev}x)`);
       return { summary: `Request filed. The owner approves it in the Arqen app by signing these limits on chain: $${a.per_trade_usd} per trade, $${a.per_day_usd} per day, up to ${lev}x, $${a.budget_usd} total, for ${a.days} days.`, data: { request: req } };
+    },
+  }),
+  tool({
+    name: "add_tweak", title: "Change a running strategy", scope: "paper", input: TweakArg,
+    description:
+      "Adds one extra rule on top of the saved rules while the strategy runs (no pause). Exit changes reach the open trade at once; entry changes apply from the next candle. Kinds: breakeven {after_pct, lock_pct}, trailing {pct}, stop {pct}, take_profit {pct}, max_hold {minutes}, close_by {at ms}, read_agrees {min_edge_pct, horizon}, with_trend {ma}, direction {side}, hours {from_utc, to_utc}, skip_wild {}, rest {losses, minutes}, size {collateral_usd}. Adding the same kind again replaces it. On a real-money strategy a change that adds risk waits for the owner's approval in the Arqen app.",
+    async run(ctx, who, a) {
+      const s = ctx.store.strategy(who.wallet, a.strategy_id);
+      const r = addTweak(ctx, who, s, a.tweak);
+      return {
+        summary: r.pending
+          ? `"${r.tweak.label}" adds risk to a real-money strategy, so it is waiting for the owner to approve it in the Arqen app. Nothing changed yet.`
+          : `Added "${r.tweak.label}" to "${s.name}": ${r.tweak.detail} ${r.tweak.effect === "now" ? "It applies to the open trade now." : "It applies from the next entry."}`,
+        data: view(s, ctx),
+      };
+    },
+  }),
+  tool({
+    name: "remove_tweak", title: "Remove a change", scope: "paper", input: { ...IdArg, tweak_id: z.string().describe("Change id from get_strategy (tweaks or pendingTweaks)") },
+    description: "Removes a change from a running strategy (the saved rule comes back), or dismisses a change still waiting for approval. On real money, removing a change that keeps risk down needs the owner.",
+    async run(ctx, who, a) {
+      const s = ctx.store.strategy(who.wallet, a.strategy_id);
+      const t = removeTweak(ctx, who, s, a.tweak_id);
+      return { summary: `Removed "${t.label}" from "${s.name}".`, data: view(s, ctx) };
+    },
+  }),
+  tool({
+    name: "set_goal", title: "Cash-out goal", scope: "paper",
+    input: {
+      ...IdArg,
+      take_home_usd: z.number().positive().nullable().describe("When the strategy's money (capital + its profit and loss, after every fee, as if closed now) reaches this, close and stop. null clears it."),
+      floor_usd: z.number().min(0).nullable().describe("When it falls to this, close and stop. null clears it."),
+    },
+    description: "Sets the cash-out goal and the loss floor in this strategy's money (capital + its results after every fee, as if everything closed now). Reaching either closes the open trade and stops the strategy. The goal triggers a little above the target so the payout reaches it; a sudden price jump can fill below the floor.",
+    async run(ctx, who, a) {
+      const s = ctx.store.strategy(who.wallet, a.strategy_id);
+      if (s.status === "ended") throw new UserError("This strategy has ended.");
+      if (a.take_home_usd !== null && a.floor_usd !== null && a.floor_usd >= a.take_home_usd) throw new UserError("The loss floor must be below the take-home goal.");
+      const old = s.goal;
+      const riskier = old?.floorUsd != null && (a.floor_usd === null || a.floor_usd < old.floorUsd);
+      if (!who.owner && s.mode === "live" && riskier) throw new UserError("Lowering or removing the loss floor of a real-money strategy needs the owner, in the Arqen app.");
+      const money: { nowUsd?: number } = ctx.engine.money ? ctx.engine.money(s) : {};
+      // a target already passed would close everything at once: make the owner say "close" instead
+      if (typeof money.nowUsd === "number") {
+        if (a.take_home_usd !== null && a.take_home_usd <= money.nowUsd) throw new UserError(`"${s.name}" already has $${money.nowUsd.toFixed(2)}. Pick a take-home goal above that, or close the trade now.`);
+        if (a.floor_usd !== null && a.floor_usd >= money.nowUsd) throw new UserError(`"${s.name}" has $${money.nowUsd.toFixed(2)} now. Pick a loss floor below that, or close the trade now.`);
+      }
+      s.goal = a.take_home_usd === null && a.floor_usd === null ? undefined : { takeHomeUsd: a.take_home_usd, floorUsd: a.floor_usd, setAt: Date.now(), setBy: who.source };
+      const f = (x: number | null) => (x === null ? "none" : `$${x.toFixed(2)}`);
+      logChange(ctx, s, who.source, s.goal ? `set the goal: take home ${f(a.take_home_usd)}, floor ${f(a.floor_usd)}` : "cleared the goal and floor");
+      ctx.store.save();
+      const now = typeof money.nowUsd === "number" ? ` It has $${money.nowUsd.toFixed(2)} now.` : "";
+      return { summary: s.goal ? `Goal set for "${s.name}": take home ${f(a.take_home_usd)}, floor ${f(a.floor_usd)}.${now}` : `Goal cleared for "${s.name}".`, data: view(s, ctx) };
+    },
+  }),
+  tool({
+    name: "close_trade", title: "Close the open trade", scope: "paper", input: IdArg,
+    description: "Closes the strategy's open trade at market now. The strategy keeps running and can open a new trade on its next signal.",
+    async run(ctx, who, a) {
+      const s = ctx.store.strategy(who.wallet, a.strategy_id);
+      if (!ctx.engine.closeNow) throw new UserError("Closing a single trade isn't available here.");
+      const msg = await ctx.engine.closeNow(s, who.source);
+      logChange(ctx, s, who.source, "closed the open trade (the agent keeps running)");
+      return { summary: msg, data: view(s, ctx) };
     },
   }),
   tool({

@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { OAuthClient, OAuthCode } from "./oauth";
+import type { Tweak } from "./tweaks";
 
 export type Scope = "read" | "build" | "paper" | "request_live";
 export const ALL_SCOPES: readonly Scope[] = ["read", "build", "paper", "request_live"];
@@ -93,6 +94,20 @@ export interface StrategyRow {
   /** The engine's newest decision and the last few (newest first). */
   lastCheck?: Check;
   checks?: Check[];
+  /** Changes laid on top of the saved rules while it runs (active and waiting for the owner), newest first. */
+  tweaks?: Tweak[];
+  /** Bumped on every tweak change (trades remember the rules they ran under). */
+  tweakVersion?: number;
+  /** Cash-out goal and loss floor, in this strategy's money (capital + its profit and loss after fees). */
+  goal?: { takeHomeUsd: number | null; floorUsd: number | null; setAt: number; setBy: string };
+  /** Set when the goal or the floor ended the strategy. */
+  payout?: { kind: "goal" | "floor"; at: number; amountUsd: number; targetUsd: number; text: string; tx: string | null };
+  /** Closed profit/loss after every fee, per mode (kept here so it survives trade-history trimming). */
+  realizedUsd?: Partial<Record<StrategyMode, number>>;
+  /** Losing trades in a row (for "rest after N losses"). */
+  lossStreak?: number;
+  /** What changed and who changed it, newest first (≤ 50). */
+  changes?: { at: number; by: string; text: string }[];
 }
 
 export interface TradeRow {
@@ -111,6 +126,8 @@ export interface TradeRow {
   reason: string;
   at: number;
   tx?: string;
+  /** Changes that were on when this trade opened (their chip labels). */
+  tweaks?: string[];
 }
 
 export interface Activity {

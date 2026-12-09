@@ -37,6 +37,20 @@ test("only tokens with running practice get prices; Arqen markets and live strat
   assert.equal(asked.length, 1, "refreshes at most every 15 s");
 });
 
+test("a slow price source never holds the engine's loop for more than a moment", async () => {
+  const store = new Store(null);
+  store.d.strategies.push(row({}));
+  let release: () => void = () => {};
+  const tm = new TokenMarkets(store, () => new Promise((r) => { release = () => r(new Map([[WOOF, 0.5]])); }));
+  const t = Date.now();
+  const out = await tm.add(new Map(), 1_000_000);
+  assert.ok(Date.now() - t < 1_000, `waited ${Date.now() - t} ms`);
+  assert.equal(out.get(WOOF), undefined, "no price yet: the token just waits for a later tick");
+  release();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok((await tm.add(new Map(), 1_001_000)).get(WOOF), "the refresh lands on a later tick");
+});
+
 test("engine practices a token strategy end to end on its practice market", async () => {
   const store = new Store(null);
   const s = row({ status: "stopped" });

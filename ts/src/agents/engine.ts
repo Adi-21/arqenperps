@@ -13,6 +13,9 @@ import { bpsOf, closePnl, liquidationPnl, liquidationPrice, positionPnl, quoteOp
 import type { Store, StrategyRow, TradeRow } from "./store";
 import { newId, UserError, type Check } from "./store";
 import { marketRead, type MarketRead } from "./read";
+import { stopLevel } from "./signals";
+import { parseSpec, type PerpStrategySpec } from "./spec";
+import { applyTweaks } from "./tweaks";
 
 export interface Bar { t: number; o: number; h: number; l: number; c: number }
 export type Side = "long" | "short";
@@ -22,7 +25,7 @@ export interface PosView { side: Side; entryPrice: number; openedAt: number; pea
 export interface Brain {
   entrySignal(spec: unknown, closedBars: Bar[]): { side: Side | null; reason: string; waiting?: boolean };
   exitCheck(spec: unknown, pos: PosView, price: number, nowMs: number): { close: boolean; reason: string };
-  canEnter(spec: unknown, st: { dayPnlUsd: number; lastLossAt?: number }, nowMs: number): { ok: boolean; reason: string };
+  canEnter(spec: unknown, st: { dayPnlUsd: number; lastLossAt?: number; lossStreak?: number }, nowMs: number): { ok: boolean; reason: string };
   /** Real history for indicator warm-up (newest last). */
   history(market: string, timeframe: string, bars: number): Promise<Bar[]>;
   /** The newest few finished candles from the same market data the backtest uses (to correct live-built candles). */
@@ -69,6 +72,17 @@ interface Spec {
   outlook_filter?: { horizon?: number; sample_bars?: number };
   entry: { collateral_usd: number; leverage: number; max_slippage_bps?: number };
   risk: { capital_usd: number };
+  exits?: { stop_loss_pct?: number; take_profit_pct?: number };
+}
+
+/** This strategy's money right now, as if everything closed now, after every fee. */
+export interface Money {
+  startUsd: number;
+  nowUsd: number;
+  realizedUsd: number;
+  openPnlUsd: number | null;
+  closeFeeUsd: number;
+  open: boolean;
 }
 /** Engine-owned position record (stored on the strategy row). */
 interface Pos {
@@ -94,6 +108,9 @@ const TF_MS: Record<Spec["timeframe"], number> = { "1m": 60_000, "5m": 300_000, 
 const WARMUP_BARS = 3000; // covers the longest averages a spec allows, so live indicators match the backtest
 const MAX_FAILURES = 3;
 const MAX_CHECKS = 20;
+/** The goal triggers this far (share of the open trade's size) beyond the target, so the price can move a little
+ *  while the close confirms and the payout still reaches the goal. */
+const GOAL_CUSHION = 0.0005;
 /** Live-built candles are corrected from market data only for 5m and longer (1m would spend the data budget). */
 const CORRECT_MIN_TF_MS = 300_000;
 const USDC = 1_000_000;
@@ -179,9 +196,74 @@ export class Engine {
     this.timer = null;
   }
 
+  private eff = new Map<string, { key: string; spec: Spec }>();
+
+  /** What the strategy trades now: its saved rules + its active changes. */
+  specOf(s: StrategyRow): Spec {
+    const active = (s.tweaks ?? []).filter((t) => t.status === "active" && t.kind !== "close_by");
+    if (!active.length) return s.spec as Spec;
+    const key = `${s.version}:${s.tweakVersion ?? 0}`;
+    const hit = this.eff.get(s.id);
+    if (hit?.key === key) return hit.spec;
+    const r = parseSpec(applyTweaks(s.spec as PerpStrategySpec, active));
+    const spec = (r.ok ? r.spec : s.spec) as Spec; // changes are checked when added; never trade on a broken mix
+    this.eff.set(s.id, { key, spec });
+    return spec;
+  }
+
+  /** Closed profit/loss after fees for the strategy's current mode (backfilled from its trades once). */
+  private realized(s: StrategyRow): number {
+    s.realizedUsd ??= {};
+    if (s.realizedUsd[s.mode] === undefined)
+      s.realizedUsd[s.mode] = this.d.store.d.trades.filter((t) => t.strategyId === s.id && t.mode === s.mode).reduce((a, t) => a + t.pnlUsd - t.feeUsd, 0);
+    return s.realizedUsd[s.mode]!;
+  }
+
+  /** This strategy's money if everything closed now: capital + closed results + the open trade, after every fee
+   *  (the close fee, the borrow so far, profit at the lower of live and average price, as the program pays). */
+  money(s: StrategyRow, nowMs = Date.now()): Money {
+    const spec = this.specOf(s);
+    const startUsd = s.mode === "paper" ? (s.paper?.startUsd ?? spec.risk.capital_usd) : spec.risk.capital_usd;
+    const realizedUsd = this.realized(s);
+    const pos = s.position as Pos | null | undefined;
+    const m = this.last.get(spec.market);
+    let openPnlUsd: number | null = null;
+    let closeFeeUsd = 0;
+    if (pos && m) {
+      const nowSec = BigInt(Math.floor(nowMs / 1000));
+      const pnl = closePnl(positionPnl(this.progPos(pos), m.feed.price, nowSec), positionPnl(this.progPos(pos), m.feed.ema, nowSec));
+      const equity = BigInt(pos.collateral) + pnl;
+      const fee = bpsOf(BigInt(pos.notional), BigInt(m.market.tradingFeeBps));
+      const feeTaken = fee < equity ? fee : equity > 0n ? equity : 0n;
+      closeFeeUsd = usd(feeTaken);
+      openPnlUsd = usd(pnl) - closeFeeUsd;
+    }
+    const r2 = (x: number) => Math.round(x * 100) / 100;
+    return {
+      startUsd: r2(startUsd),
+      nowUsd: r2(startUsd + realizedUsd + (openPnlUsd ?? 0)),
+      realizedUsd: r2(realizedUsd),
+      openPnlUsd: openPnlUsd === null ? null : r2(openPnlUsd),
+      closeFeeUsd: r2(closeFeeUsd),
+      open: !!pos,
+    };
+  }
+
+  /** Close the open trade at market; the strategy keeps running. */
+  async closeNow(s: StrategyRow, by: string): Promise<string> {
+    if (!s.position) throw new UserError("There is no open trade to close.");
+    const market = this.specOf(s).market;
+    const m = this.last.get(market) ?? (await this.d.markets()).get(market);
+    if (!m) throw new UserError("Market data is unavailable right now. Try again in a moment.");
+    const r = await this.closePos(s, m, `closed by ${by}; the agent keeps running`);
+    if (!r) throw new UserError("Closing the trade did not go through. The agent will keep trying its exits; try again in a moment.");
+    this.d.store.save();
+    return `Closed the open trade: ${r}. The agent keeps running.`;
+  }
+
   // ── control (from tools / the app) ──
   start(s: StrategyRow) {
-    const spec = s.spec as Spec;
+    const spec = this.specOf(s);
     if (s.status === "ended") throw new UserError("This strategy has ended. Save it again to run it.");
     if (s.mode === "live") {
       const clash = this.d.store.d.strategies.find((x) => x !== s && x.wallet === s.wallet && x.mode === "live" && x.status === "running" && (x.spec as Spec).market === spec.market);
@@ -208,7 +290,7 @@ export class Engine {
   async end(s: StrategyRow): Promise<string> {
     let msg = `"${s.name}" ended.`;
     if (s.position) {
-      const m = this.last.get((s.spec as Spec).market) ?? (await this.d.markets()).get((s.spec as Spec).market);
+      const m = this.last.get(this.specOf(s).market) ?? (await this.d.markets()).get(this.specOf(s).market);
       if (!m) throw new UserError("Market data is unavailable right now. Try again in a moment.");
       const r = await this.closePos(s, m, "ended by the owner");
       msg = r ? `"${s.name}" ended. Closed the open position: ${r}.` : `"${s.name}" could not close its position yet. It is paused; exits keep trying.`;
@@ -227,13 +309,25 @@ export class Engine {
   view(s: StrategyRow): Record<string, unknown> | null {
     const pos = s.position as Pos | null | undefined;
     if (!pos) return null;
-    const spec = s.spec as Spec & { exits?: { stop_loss_pct?: number; take_profit_pct?: number } };
+    const spec = this.specOf(s);
     const m = this.last.get(spec.market);
     const nowSec = BigInt(Math.floor(Date.now() / 1000));
     const p = this.progPos(pos);
     const sl = spec.exits?.stop_loss_pct;
     const tp = spec.exits?.take_profit_pct;
     const dir = pos.side === "long" ? 1 : -1;
+    // the stop right now (a break-even stop once it has kicked in); falls back to the plain stop for partial specs
+    let stop: number | null = sl ? pos.entryPrice * (1 - (dir * sl) / 100) : null;
+    let stopKind = "stop_loss";
+    if (sl) {
+      try {
+        const st = stopLevel(spec as unknown as PerpStrategySpec, pos);
+        stop = st.level;
+        stopKind = st.kind;
+      } catch {
+        /* keep the plain stop */
+      }
+    }
     return {
       side: pos.side,
       leverage: pos.collateralUsd ? +(pos.notionalUsd / pos.collateralUsd).toFixed(2) : null,
@@ -242,7 +336,8 @@ export class Engine {
       notionalUsd: pos.notionalUsd,
       collateralUsd: pos.collateralUsd,
       pnlUsd: m ? +usd(positionPnl(p, m.feed.price, nowSec)).toFixed(4) : null,
-      stopPrice: sl ? +(pos.entryPrice * (1 - (dir * sl) / 100)).toPrecision(8) : null,
+      stopPrice: stop === null ? null : +stop.toPrecision(8),
+      stopKind,
       takeProfitPrice: tp ? +(pos.entryPrice * (1 + (dir * tp) / 100)).toPrecision(8) : null,
       liquidationPrice: m ? +scaledToUsd(liquidationPrice({ side: p.side, size: p.size, notional: p.notional, collateral: p.collateral }, m.market.maintenanceBps)).toPrecision(8) : null,
       openedAt: pos.openedAt,
@@ -252,7 +347,7 @@ export class Engine {
 
   /** What the agent last decided and why, when it checks next, and its read of the market (for the app and AI tools). */
   insight(s: StrategyRow): { lastCheck: Check | null; recentChecks: Check[]; nextCheckAt: number | null; read: MarketRead | null } {
-    const spec = s.spec as Spec;
+    const spec = this.specOf(s);
     const tfMs = TF_MS[spec.timeframe] ?? 900_000;
     const now = Date.now();
     return {
@@ -322,10 +417,13 @@ export class Engine {
   async tick(nowMs = Date.now()) {
     if (this.busy) return;
     this.busy = true;
+    const started = Date.now();
+    let marketsMs = 0;
     try {
       const active = this.d.store.d.strategies.filter((s) => s.status === "running" || ((s.status === "paused") && s.position));
       if (!active.length && this.last.size) return;
       const markets = await this.d.markets();
+      marketsMs = Date.now() - started;
       this.last = markets;
       const closedNow = new Set<string>();
       for (const [sym, m] of markets) {
@@ -343,10 +441,10 @@ export class Engine {
       for (const key of closedNow) {
         const [market, tf] = key.split(":") as [string, Spec["timeframe"]];
         const c = this.candles.get(key)!;
-        if (running.some((s) => `${(s.spec as Spec).market}:${(s.spec as Spec).timeframe}` === key) && c.closed.length) this.scheduleCorrection(market, tf, c.closed.at(-1)!.t);
+        if (running.some((s) => `${this.specOf(s).market}:${this.specOf(s).timeframe}` === key) && c.closed.length) this.scheduleCorrection(market, tf, c.closed.at(-1)!.t);
       }
       for (const s of running) {
-        const spec = s.spec as Spec;
+        const spec = this.specOf(s);
         const key = `${spec.market}:${spec.timeframe}`;
         if (closedNow.has(key) || correctedNow.has(key)) this.refreshRead(spec);
       }
@@ -359,11 +457,13 @@ export class Engine {
       }
     } finally {
       this.busy = false;
+      const ms = Date.now() - started;
+      if (ms > 3_000) this.log({ e: "tick_slow", ms, marketsMs }); // exits, goals and floors run once per tick
     }
   }
 
   private async step(s: StrategyRow, markets: Map<string, MarketState>, closedNow: Set<string>, nowMs: number, correctedNow = new Map<string, number>()) {
-    const spec = s.spec as Spec;
+    const spec = this.specOf(s);
     const m = markets.get(spec.market);
     if (!m) return;
     const price = scaledToUsd(m.feed.price);
@@ -371,6 +471,21 @@ export class Engine {
     if (dayKey(nowMs) !== s.dayKey) Object.assign(s, { dayKey: dayKey(nowMs), dayPnlUsd: 0 });
 
     if (s.mode === "live") await this.reconcile(s, m, nowMs);
+
+    // "stop at a time": close the open trade and pause
+    const stopAt = (s.tweaks ?? []).find((t) => t.kind === "close_by" && t.status === "active");
+    if (stopAt && nowMs >= Number(stopAt.params.at)) {
+      const when = new Date(Number(stopAt.params.at)).toISOString().slice(11, 16);
+      if (s.position && !(await this.closePos(s, m, `the stop time you set (${when} UTC)`, nowMs))) return; // live close failed: retry next tick
+      s.tweaks = (s.tweaks ?? []).filter((t) => t !== stopAt);
+      s.tweakVersion = (s.tweakVersion ?? 0) + 1;
+      this.change(s, "the agent", `Stop time ${when} UTC reached: closed any open trade and paused.`, nowMs);
+      this.pause(s, `stopped at ${when} UTC, the time you set`);
+      return;
+    }
+
+    // cash-out goal and loss floor
+    if (s.goal && (await this.watchGoal(s, m, nowMs))) return;
     const pos = s.position as Pos | null | undefined;
 
     // exits: every tick, also while paused
@@ -414,7 +529,7 @@ export class Engine {
     } else return;
     const candleAt = c.closed.at(-1)?.t ?? Math.floor(nowMs / TF_MS[spec.timeframe]) * TF_MS[spec.timeframe] - TF_MS[spec.timeframe];
     const sig = this.d.brain.entrySignal(spec, c.closed);
-    const gate = this.d.brain.canEnter(spec, { dayPnlUsd: s.dayPnlUsd ?? 0, lastLossAt: s.lastLossAt }, nowMs);
+    const gate = this.d.brain.canEnter(spec, { dayPnlUsd: s.dayPnlUsd ?? 0, lastLossAt: s.lastLossAt, lossStreak: s.lossStreak ?? 0 }, nowMs);
     if (!gate.ok) {
       this.check(s, { candleAt, outcome: "blocked", side: sig.side, reason: sig.side ? `${gate.reason} (${sig.reason})` : gate.reason, source }, nowMs);
       if (sig.side) this.note(s, `${sig.side} signal blocked: ${gate.reason}`);
@@ -433,6 +548,49 @@ export class Engine {
     }
   }
 
+  /** Ends the strategy when its money reaches the goal or falls to the floor (closing the open trade first).
+   *  Returns true when it acted. */
+  private async watchGoal(s: StrategyRow, m: MarketState, nowMs: number): Promise<boolean> {
+    const g = s.goal!;
+    if (s.status === "ended") return false;
+    const money = this.money(s, nowMs);
+    const pos = s.position as Pos | null | undefined;
+    const cushion = pos ? pos.notionalUsd * GOAL_CUSHION : 0;
+    const kind: "goal" | "floor" | null =
+      g.takeHomeUsd !== null && money.nowUsd - cushion >= g.takeHomeUsd ? "goal" : g.floorUsd !== null && money.nowUsd <= g.floorUsd + cushion ? "floor" : null;
+    if (!kind) return false;
+    if (!pos && s.status !== "running") return false;
+    const target = kind === "goal" ? g.takeHomeUsd! : g.floorUsd!;
+    let closed = "";
+    let tx: string | null = null;
+    if (pos) {
+      const r = await this.closePos(s, m, kind === "goal" ? `cash-out goal of $${target.toFixed(2)} reached` : `loss floor of $${target.toFixed(2)} reached`, nowMs);
+      if (!r) return true; // a live close failed: exits keep trying next tick
+      closed = `Closed the ${this.specOf(s).market} ${pos.side}. `;
+      tx = [...this.d.store.d.trades].reverse().find((t) => t.strategyId === s.id && t.action === "close")?.tx ?? null;
+    }
+    const amount = this.money(s, nowMs).nowUsd;
+    const where = s.mode === "live" ? "The money is in your wallet. " : "Practice money. ";
+    const text =
+      kind === "goal"
+        ? `Goal reached: $${amount.toFixed(2)} (goal $${target.toFixed(2)}). ${closed}${where}The strategy has stopped.`
+        : `Loss floor reached: $${amount.toFixed(2)} (floor $${target.toFixed(2)}). ${closed}${where}The strategy has stopped.`;
+    s.payout = { kind, at: nowMs, amountUsd: amount, targetUsd: target, text, tx };
+    s.status = "ended";
+    s.updatedAt = nowMs;
+    this.d.store.log(s.wallet, s.name, text);
+    this.change(s, "the agent", text, nowMs);
+    this.log({ e: "payout", strategy: s.id, mode: s.mode, kind, amountUsd: amount, targetUsd: target });
+    this.d.store.save();
+    return true;
+  }
+
+  /** Adds a line to the strategy's change log (newest first). */
+  change(s: StrategyRow, by: string, text: string, nowMs = Date.now()) {
+    s.changes = [{ at: nowMs, by, text }, ...(s.changes ?? [])].slice(0, 50);
+    this.d.store.save();
+  }
+
   private holdReason(spec: Spec & { exits?: { stop_loss_pct?: number; take_profit_pct?: number } }, pos: Pos, price: number): string {
     const dir = pos.side === "long" ? 1 : -1;
     const move = ((price / pos.entryPrice - 1) * 100 * dir).toFixed(2);
@@ -447,7 +605,7 @@ export class Engine {
 
   /** Opens a trade; returns why it was skipped, or null when it opened. Throws if a live trade failed. */
   private async openPos(s: StrategyRow, m: MarketState, side: Side, reason: string, nowMs: number): Promise<string | null> {
-    const spec = s.spec as Spec;
+    const spec = this.specOf(s);
     const sideN = side === "long" ? LONG : SHORT;
     const collateral = toUnits(spec.entry.collateral_usd);
     const levBps = Math.round(spec.entry.leverage * 10_000);
@@ -480,7 +638,8 @@ export class Engine {
     };
     s.position = pos as unknown as Record<string, unknown>;
     s.failures = 0;
-    this.trade(s, { action: "open", side, price: entryPrice, collateralUsd: pos.collateralUsd, notionalUsd: pos.notionalUsd, feeUsd, pnlUsd: 0, reason, at: nowMs, tx });
+    const tweaks = (s.tweaks ?? []).filter((t) => t.status === "active").map((t) => t.label);
+    this.trade(s, { action: "open", side, price: entryPrice, collateralUsd: pos.collateralUsd, notionalUsd: pos.notionalUsd, feeUsd, pnlUsd: 0, reason, at: nowMs, tx, ...(tweaks.length ? { tweaks } : {}) });
     return null;
   }
 
@@ -514,6 +673,7 @@ export class Engine {
     const net = pnlUsd - feeUsd - pos.openFeeUsd;
     s.dayPnlUsd = (s.dayPnlUsd ?? 0) + net;
     if (net < 0) s.lastLossAt = nowMs;
+    s.lossStreak = net < 0 ? (s.lossStreak ?? 0) + 1 : 0;
     s.position = null;
     s.failures = 0;
     this.trade(s, { action: "close", side: pos.side, price, collateralUsd: pos.collateralUsd, notionalUsd: pos.notionalUsd, feeUsd, pnlUsd, reason, at: nowMs, tx });
@@ -560,7 +720,9 @@ export class Engine {
   }
 
   private trade(s: StrategyRow, t: Omit<TradeRow, "id" | "strategyId" | "wallet" | "mode" | "market">) {
-    const row: TradeRow = { id: newId("trd"), strategyId: s.id, wallet: s.wallet, mode: s.mode, market: (s.spec as Spec).market, ...t };
+    this.realized(s);
+    s.realizedUsd![s.mode] = (s.realizedUsd![s.mode] ?? 0) + t.pnlUsd - t.feeUsd;
+    const row: TradeRow = { id: newId("trd"), strategyId: s.id, wallet: s.wallet, mode: s.mode, market: this.specOf(s).market, ...t };
     this.d.store.d.trades.push(row);
     if (this.d.store.d.trades.length > 20_000) this.d.store.d.trades.splice(0, 1000);
     const pnl = t.action === "open" ? "" : ` ${t.pnlUsd - t.feeUsd >= 0 ? "+" : "−"}$${Math.abs(t.pnlUsd - t.feeUsd).toFixed(2)}`;

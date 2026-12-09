@@ -10,6 +10,9 @@ import { isArqenMarket, TOKEN_PARAMS } from "./spec";
 import type { Store } from "./store";
 
 const REFRESH_MS = 15_000;
+/** Longest the engine's 1 s loop waits for a token price refresh. The price source is slow when it is busy
+ *  (10 s+ between calls), and waiting longer would hold up the exits, goals and floors of every strategy. */
+const MAX_WAIT_MS = 250;
 const UNLIMITED_POOL = 10n ** 15n; // $1B in 6-decimal USDC: practice fills are never limited by pool size
 const BATCH = 30;
 
@@ -82,8 +85,13 @@ export class TokenMarkets {
         .catch(() => undefined) // a missed refresh only delays entries (prices older than 30 s are refused)
         .finally(() => { this.loading = null; });
     }
-    // a new token, or a price about to go stale (trades refuse prices over 30 s old): wait for the refresh
-    if (this.loading && want.some((w) => nowMs - (this.prices.get(w)?.at ?? -Infinity) > 20_000)) await this.loading;
+    // a new token, or a price about to go stale (trades refuse prices over 30 s old): wait a moment for the refresh,
+    // never long (a token without a fresh price just waits for a later tick)
+    if (this.loading && want.some((w) => nowMs - (this.prices.get(w)?.at ?? -Infinity) > 20_000)) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([this.loading, new Promise<void>((r) => { timer = setTimeout(r, MAX_WAIT_MS); })]);
+      clearTimeout(timer);
+    }
     const out = new Map(base);
     for (const mint of want) {
       const p = this.prices.get(mint);

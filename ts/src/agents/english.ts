@@ -76,6 +76,11 @@ export function describeSpec(s: PerpStrategySpec, params: MarketParams = paramsF
       `Only goes long while the price is above its ${s.trend_filter.ma}-candle ${kind} average, and only short while it is below.`,
     );
   }
+  if (s.entry_hours) {
+    const hh = (h: number) => `${String(h % 24).padStart(2, "0")}:00`;
+    lines.push(`Only opens new trades between ${hh(s.entry_hours.from_utc)} and ${hh(s.entry_hours.to_utc)} UTC.`);
+  }
+  if (s.skip_wild) lines.push("Skips new trades while the market is wild (candles moving more than in 80% of the last 200 candles).");
   if (s.outlook_filter) {
     const f = s.outlook_filter;
     lines.push(
@@ -92,12 +97,20 @@ export function describeSpec(s: PerpStrategySpec, params: MarketParams = paramsF
     lines.push(`Take-profit: closes the whole trade when the price moves ${pct(x.take_profit_pct)} in its favour (about ${pct(x.take_profit_pct * lev)} on the collateral, before fees).`);
   if (x.trailing_stop_pct !== undefined)
     lines.push(`Trailing stop: closes the trade if the price gives back ${pct(x.trailing_stop_pct)} from its best level since the trade opened.`);
+  if (x.breakeven_after_pct !== undefined)
+    lines.push(
+      (x.breakeven_lock_pct ?? 0) > 0
+        ? `Profit lock: once the price moves ${pct(x.breakeven_after_pct)} in the trade's favour, the stop moves to the entry price plus ${pct(x.breakeven_lock_pct!)}.`
+        : `Break-even stop: once the price moves ${pct(x.breakeven_after_pct)} in the trade's favour, the stop moves to the entry price (a trade closed there loses only the fees).`,
+    );
   if (x.max_hold_minutes !== undefined) lines.push(`Closes any trade still open after ${duration(x.max_hold_minutes)}.`);
   lines.push(
     `Capital: ${usd(s.risk.capital_usd)}. At most ${s.risk.max_open_positions} open trade in ${marketLabel(s.market)} at a time.`,
     `Stops opening new trades for the rest of the day (UTC) once that day's losses reach ${usd(s.risk.daily_loss_limit_usd)}.`,
   );
   if (s.risk.cooldown_minutes > 0) lines.push(`Waits ${duration(s.risk.cooldown_minutes)} after a losing trade before opening another.`);
+  if (s.risk.rest_after_losses !== undefined)
+    lines.push(`After ${s.risk.rest_after_losses} losing trade${s.risk.rest_after_losses === 1 ? "" : "s"} in a row, rests ${duration(s.risk.rest_minutes ?? 60)} before the next trade.`);
   lines.push(
     `Costs: ${pct(params.tradingFeeBps / 100)} of the position size when a trade opens and again when it closes (${usd((size * params.tradingFeeBps) / 10_000)} each way here), plus ${pct(params.borrowBpsPerHour / 100)} of the position size per hour held (${usd((size * params.borrowBpsPerHour) / 10_000)} per hour).`,
     `Profit on one trade is capped at ${pct(params.maxProfitBps / 100)} of its collateral (${usd((s.entry.collateral_usd * params.maxProfitBps) / 10_000)}).`,
