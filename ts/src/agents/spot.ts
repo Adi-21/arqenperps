@@ -351,15 +351,20 @@ export class SpotTrader implements SpotExec {
     return { tx: sig, tokensRaw: -d.tokens, decimals: info.decimals, lamports: d.lamports, usd, priceUsd: tokens > 0 ? usd / tokens : 0 };
   }
 
+  /** Time limits for the wallet view: it feeds the app's main data call, so it must never hang. */
+  timeouts = { viewPriceMs: 2_500, rpcMs: 6_000 };
+
   async view(owner: string): Promise<SpotWalletView> {
     const info = await this.signer.info(owner);
     if (!info.wallet) return { wallet: null, sol: 0, solUsd: null, tokens: [], usage: null, limits: info.limits, paused: info.paused };
     this.wallets.set(owner, info.wallet);
     const w = new PublicKey(info.wallet);
+    const slow = () => new UserError("Your agent wallet's balance is slow to load right now. Try again in a moment.");
     const [lamports, accts, solUsd] = await Promise.all([
-      this.conn.getBalance(w, "confirmed"),
-      Promise.all([TOKEN_PROGRAM, TOKEN_2022_PROGRAM].map((programId) => this.conn.getParsedTokenAccountsByOwner(w, { programId }, "confirmed").then((r) => r.value).catch(() => []))),
-      this.prices([WSOL]).then((m) => m.get(WSOL) ?? null).catch(() => null),
+      within(this.conn.getBalance(w, "confirmed"), this.timeouts.rpcMs, slow),
+      within(Promise.all([TOKEN_PROGRAM, TOKEN_2022_PROGRAM].map((programId) => this.conn.getParsedTokenAccountsByOwner(w, { programId }, "confirmed").then((r) => r.value).catch(() => []))), this.timeouts.rpcMs, slow),
+      // the dollar value is a nice-to-have: shown when the price comes quickly, never waited for
+      within(this.prices([WSOL]).then((m) => m.get(WSOL) ?? null), this.timeouts.viewPriceMs, () => new Error("price timeout")).catch(() => null),
     ]);
     const tokens = accts
       .flat()
@@ -372,6 +377,14 @@ export class SpotTrader implements SpotExec {
   withdraw(owner: string, asset: "SOL" | string, amount: "all" | bigint) {
     return this.signer.withdraw(owner, asset, amount);
   }
+}
+
+/** Resolves like `p`, or rejects with `err()` after `ms`. */
+function within<T>(p: Promise<T>, ms: number, err: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(err()), ms);
+    p.then((v) => (clearTimeout(t), resolve(v)), (e) => (clearTimeout(t), reject(e)));
+  });
 }
 
 const ATA_PROGRAM = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");

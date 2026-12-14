@@ -37,13 +37,14 @@ const keys = new LocalAgentKeys(store, randomBytes(32));
 const withdrawals: string[] = [];
 let wallet: string | null = null;
 let sol = 0;
+let viewStuck = false;
 const spot: SpotExec = {
   address: async () => wallet,
   ensure: async () => (wallet ??= Keypair.generate().publicKey.toBase58()),
   buy: async () => assert.fail("no trading here"),
   sell: async () => assert.fail("no trading here"),
   holding: async () => 0n,
-  view: async (): Promise<SpotWalletView> => ({ wallet, sol, solUsd: 200, tokens: [], usage: null, limits: { perTradeUsd: 25, perDayUsd: 100, maxWalletUsd: 250, swapsPerDay: 150 }, paused: false }),
+  view: async (): Promise<SpotWalletView> => (viewStuck ? new Promise<SpotWalletView>(() => {}) : { wallet, sol, solUsd: 200, tokens: [], usage: null, limits: { perTradeUsd: 25, perDayUsd: 100, maxWalletUsd: 250, swapsPerDay: 150 }, paused: false }),
   withdraw: async (o, asset, amount) => (withdrawals.push(`${o} ${asset} ${amount}`), { signature: "wd1", to: o }),
 };
 const started: string[] = [];
@@ -160,4 +161,18 @@ test("beta allowlist: an owner not on it sees no spot, can't open a wallet, and 
     ctx.spotAllowed = undefined;
   }
   assert.equal((await api("/v1/me", token)).body.spot, true);
+});
+
+test("the app's main data call never waits more than 3 s on the agent wallet", async () => {
+  viewStuck = true;
+  try {
+    const t0 = Date.now();
+    const me = await api("/v1/me", token);
+    const ms = Date.now() - t0;
+    assert.equal(me.status, 200);
+    assert.ok(ms < 4_000, `took ${ms} ms`);
+    assert.equal((me.body.overview as { spotWallet?: unknown }).spotWallet, null);
+  } finally {
+    viewStuck = false;
+  }
 });

@@ -56,6 +56,25 @@ export interface ToolCtx {
 /** Spot trading for this owner, or null when it isn't offered to them (yet). */
 export const spotFor = (ctx: ToolCtx, wallet: string): SpotExec | null => (ctx.spot && (!ctx.spotAllowed || ctx.spotAllowed(wallet)) ? ctx.spot : null);
 
+/** The app's main data call reads both wallets at once and never waits more than 3 s on the agent wallet. */
+const SPOT_OVERVIEW_MS = 3_000;
+async function walletsOf(ctx: ToolCtx, owner: string) {
+  const sx = spotFor(ctx, owner);
+  const [wallet, spotWallet] = await Promise.all([
+    ctx.core.wallet(owner, ctx.agentOf(owner)).catch(() => null),
+    sx
+      ? new Promise<Awaited<ReturnType<SpotExec["view"]>> | null>((resolve) => {
+          const t = setTimeout(() => resolve(null), SPOT_OVERVIEW_MS);
+          sx.view(owner).then(
+            (v) => (clearTimeout(t), resolve(v)),
+            () => (clearTimeout(t), resolve(null)),
+          );
+        })
+      : Promise.resolve(undefined),
+  ]);
+  return { wallet, spotWallet };
+}
+
 /** `owner` = the signed-in owner in the Arqen app (an AI tool never is). */
 export interface Caller { wallet: string; source: string; scopes: readonly Scope[]; owner?: boolean }
 export interface ToolOut { summary: string; data?: Record<string, unknown>; isError?: boolean }
@@ -214,8 +233,7 @@ export const TOOLS: Tool[] = [
         strategies: ss.map((s) => ({ id: s.id, name: s.name, mode: s.mode, status: s.status, market: (s.spec as { market?: string }).market })),
         practicePnlUsd: +pnl("paper").toFixed(2), livePnlUsd: +pnl("live").toFixed(2),
         openPositions: ss.filter((s) => s.position).map((s) => ({ strategy: s.name, strategyId: s.id, mode: s.mode, market: (s.spec as { market?: string }).market, ...(ctx.engine.view ? ctx.engine.view(s) : s.position) })),
-        wallet: await ctx.core.wallet(who.wallet, ctx.agentOf(who.wallet)).catch(() => null),
-        spotWallet: spotFor(ctx, who.wallet) ? await spotFor(ctx, who.wallet)!.view(who.wallet).catch(() => null) : undefined,
+        ...(await walletsOf(ctx, who.wallet)),
       };
       return { summary: `${ss.length} strategies (${ss.filter((s) => s.status === "running").length} running). Practice P&L $${data.practicePnlUsd}, live P&L $${data.livePnlUsd}.`, data };
     },
