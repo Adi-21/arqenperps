@@ -6,6 +6,8 @@
 // pool addresses.
 import { getJson, marketDataBusy, MARKET_DATA_API } from "./candles";
 import { isArqenMarket, MARKETS } from "./spec";
+import { isVenueMarket } from "./venue-ids";
+import { venueFeed } from "./venues";
 import { TOKENS } from "../arqen-markets";
 import { knownToken, rememberToken, type DexKind, type KnownToken, type TokenPool } from "./token-registry";
 import { UserError } from "./store";
@@ -344,6 +346,10 @@ export function stopScannerWarmup() {
 /** Makes sure a strategy's market has a price pool: Arqen markets have fixed pools; any other token is looked up. */
 export async function ensurePricePool(market: string): Promise<KnownToken | null> {
   if (isArqenMarket(market)) return null;
+  if (isVenueMarket(market)) {
+    await venueFeed.find(market); // a plain reason when the venue doesn't list it
+    return null;
+  }
   const have = knownToken(market);
   if (have?.pricePool) return have;
   await searchToken(market);

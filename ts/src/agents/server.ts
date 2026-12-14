@@ -14,6 +14,12 @@
 //   POST /v1/requests/:strategyId/confirm      {signature} → checks the grant on chain, then the strategy goes live
 //   POST /v1/requests/:strategyId/reject
 //   POST /v1/faucet (devnet test USDC), GET /v1/revoke-tx + POST /v1/revoke (turn the agent off on chain)
+//   Real money on Solana tokens (spot, from the owner's agent wallet; owner session only, never AI tools):
+//   GET  /v1/spot                       agent wallet: address (deposit SOL), balances, today's use of the limits
+//   POST /v1/spot/wallet                opens the owner's agent wallet (one per owner)
+//   POST /v1/spot/withdraw              {asset: "SOL"|mint, amount: "all"|raw} → always to the signed-in wallet
+//   POST /v1/spot/stop                  pauses every real-money token strategy (sells/exits keep running)
+//   POST /v1/requests/:strategyId/approve-spot   the owner approves a spot request: the strategy goes live
 //   GET  /v1/activity, GET /health
 //   public: GET /v1/presets, GET /v1/tokens/search?q=, GET /v1/scanner?list=new|trending|movers&venue=all|launchpads|dexes
 //   POST /v1/backtest {spec, days?}, POST /v1/strategies {spec}, GET /v1/strategies
@@ -26,9 +32,11 @@ import type { Auth } from "./auth";
 import type { AgentKeys } from "./keys";
 import { OAuth, type OAuthResult } from "./oauth";
 import { ALL_SCOPES, UserError, type Scope, type Store } from "./store";
-import { addTweak, approveTweak, removeTweak, runTool, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
+import { addTweak, approveTweak, removeTweak, runTool, spotFor, TOOLS, type Caller, type ToolCtx, type ToolOut } from "./tools";
 import { TweakInput } from "./tweaks";
 import { CATALOG } from "./catalog";
+import { isArqenMarket } from "./spec";
+import { isVenueMarket } from "./venue-ids";
 import { scanTokens, searchToken, type ScanList, type ScanVenue, type TokenView } from "./tokens";
 
 // ── Auto-pick: spec.market = "auto" + spec.universe → the token on the live scanner that fits the strategy ──
@@ -137,7 +145,7 @@ export interface ServerOpts {
 export const INSTRUCTIONS = `Arqen Agents runs AI trading agents on Arqen perps (Solana). The user's own wallet holds the money; a deterministic engine trades the rules you set; limits the user signs on chain cap what the agent can ever do. Gas is paid by Arqen.
 
 How to help the user:
-1. Understand their idea. Look at list_markets and list_presets for the exact strategy format. Any Solana token works for backtests and practice: find it with search_token or scan_tokens (DEXes and launchpads) and use its address as the market; real money runs on Arqen markets.
+1. Understand their idea. Look at list_markets and list_presets for the exact strategy format. Any Solana token works for backtests and practice: find it with search_token or scan_tokens (DEXes and launchpads) and use its address as the market; real money runs on Arqen markets. Perps on Hyperliquid and Aster run with practice USDC: write the market as HL:BTC or ASTER:ETH (any perp the venue lists; list_markets shows the majors).
 2. Build a spec and call preview_strategy. Show the user the plain-English rules it returns (those lines are exactly what the engine does) and any warnings. Ask before changing their numbers.
 3. Test it with test_strategy: it replays the strategy on real Solana market history with real fees, borrow and liquidation rules.
 4. create_strategy saves it; start_paper_trading runs it with practice money on live prices.
@@ -330,9 +338,44 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
         auth.ensureOwner(wallet);
         const out = await runTool(ctx, who, TOOLS.find((t) => t.name === "get_overview")!, {});
         return send(res, 200, {
-          wallet, agent: o.keys.address(wallet), faucet: !!o.live.faucetEnabled, overview: out.data ?? null,
+          wallet, agent: o.keys.address(wallet), faucet: !!o.live.faucetEnabled, spot: !!spotFor(ctx, wallet), overview: out.data ?? null,
           requests: store.strategiesOf(wallet).filter((s) => s.liveRequest).map((s) => ({ strategyId: s.id, name: s.name, rules: ctx.core.describe(s.spec), current: s.liveRequest!.specHash === s.specHash, ...s.liveRequest })),
         }, cors);
+      }
+      const spot = spotFor(ctx, wallet);
+      if (parts[1] === "spot" && spot) {
+        auth.ensureOwner(wallet);
+        if (!parts[2] && req.method === "GET") return send(res, 200, await spot.view(wallet), cors);
+        if (parts[2] === "wallet" && req.method === "POST") {
+          if (!limiter.ok(`spot-open:${wallet}`, 10)) return send(res, 429, { error: "Too many requests; slow down." }, cors);
+          const address = await spot.ensure(wallet);
+          store.log(wallet, "Arqen app", "opened the agent wallet for token trading");
+          return send(res, 200, { wallet: address }, cors);
+        }
+        if (parts[2] === "withdraw" && req.method === "POST") {
+          if (!limiter.ok(`spot-wd:${wallet}`, 10)) return send(res, 429, { error: "Too many requests; slow down." }, cors);
+          const b = (await readJson(req, 4_000)) as { asset?: unknown; amount?: unknown };
+          const asset = b.asset === "SOL" ? "SOL" : typeof b.asset === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(b.asset) ? b.asset : null;
+          if (!asset) throw new UserError("Choose SOL or a token to withdraw.");
+          const amount = b.amount === "all" || b.amount === undefined ? "all" : typeof b.amount === "string" && /^[1-9]\d{0,25}$/.test(b.amount) ? BigInt(b.amount) : null;
+          if (amount === null) throw new UserError("The amount must be \"all\" or a whole number of the token's smallest units.");
+          // an open trade's tokens: withdrawing them makes the strategy close it as "left the wallet"
+          const r = await spot.withdraw(wallet, asset, amount);
+          store.log(wallet, "Arqen app", `withdrew ${amount === "all" ? "all" : amount.toString()} ${asset === "SOL" ? "SOL" : asset} from the agent wallet to ${r.to}`);
+          return send(res, 200, r, cors);
+        }
+        if (parts[2] === "stop" && req.method === "POST") {
+          let n = 0;
+          for (const s of store.strategiesOf(wallet)) {
+            const sm = String((s.spec as { market?: string }).market ?? "");
+            if (s.mode === "live" && s.status === "running" && !isArqenMarket(sm) && !isVenueMarket(sm)) {
+              ctx.engine.pause(s, "the owner stopped real-money token trading");
+              n++;
+            }
+          }
+          store.log(wallet, "Arqen app", `stopped real-money token trading (${n} strategies paused)`);
+          return send(res, 200, { ok: true, paused: n }, cors);
+        }
       }
       if (url.pathname === "/v1/faucet" && req.method === "POST") {
         if (!o.live.faucet || !o.live.faucetEnabled) return send(res, 404, { error: "Test USDC is only on devnet." }, cors);
@@ -457,6 +500,23 @@ export function startServer(ctx: ToolCtx, auth: Auth, store: Store, o: ServerOpt
           store.save();
           throw new UserError("The rules changed after this request was made. Ask your AI tool to request again, then review the new rules.");
         }
+        if (parts[3] === "approve-spot") {
+          if (r.kind !== "spot" || !spot) throw new UserError("This request is approved by signing on chain.");
+          const view = await spot.view(wallet);
+          if (!view.wallet) throw new UserError("Open your agent wallet and add SOL first.");
+          if (view.paused) throw new UserError("New token buys are paused right now. Try again later.");
+          const need = r.caps.perTradeUsd / (view.solUsd ?? Infinity) + 0.01;
+          if (view.sol < need) throw new UserError(`Add SOL to your agent wallet first: one buy needs about ${need.toFixed(3)} SOL (with 0.01 SOL kept for fees); it has ${view.sol.toFixed(4)}.`);
+          r.status = "approved";
+          r.decidedAt = Date.now();
+          s.mode = "live";
+          s.position = null;
+          s.failures = 0;
+          ctx.engine.start(s);
+          store.log(wallet, "Arqen app", `approved real-money spot trading for ${s.name}`);
+          return send(res, 200, { ok: true, strategy: s.id, mode: s.mode }, cors);
+        }
+        if (r.kind === "spot" && parts[3] !== "reject") throw new UserError("Approve this one in your agent wallet.");
         if (parts[3] === "approve-tx") {
           const agent = await o.keys.ensure(wallet); // the owner's agent key is assigned on the first approval
           const tx = await o.live.buildGrantTx(wallet, agent, r.caps, (s.spec as { market: string }).market);

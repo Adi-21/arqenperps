@@ -79,7 +79,15 @@ export async function send(conn: Connection, ixs: TransactionInstruction[], sign
   return submitRaw(conn, tx.serialize(), blockhash, lastValidBlockHeight, o.confirmMs ?? 30_000);
 }
 
-export async function submitRaw(conn: Connection, raw: Uint8Array, blockhash: string, lastValidBlockHeight: number, confirmMs = 30_000): Promise<string> {
+export async function submitRaw(
+  conn: Connection,
+  raw: Uint8Array,
+  blockhash: string,
+  lastValidBlockHeight: number,
+  confirmMs = 30_000,
+  /** pollMs: how often to check for confirmation; onSent: runs once the RPC accepted it (simulation passed). */
+  o: { pollMs?: number; onSent?: () => void } = {},
+): Promise<string> {
   let sig: string;
   try {
     sig = await conn.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 3 });
@@ -87,6 +95,9 @@ export async function submitRaw(conn: Connection, raw: Uint8Array, blockhash: st
     const logs = (e as { logs?: string[] }).logs ?? [];
     throw new SendError((e as Error).message, logs);
   }
+  o.onSent?.();
+  const pollMs = o.pollMs ?? 700;
+  const every = (ms: number) => Math.max(1, Math.round(ms / pollMs));
   const rebroadcast = () => {
     conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => undefined);
     for (const c of extraRpcs) c.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => undefined);
@@ -96,15 +107,15 @@ export async function submitRaw(conn: Connection, raw: Uint8Array, blockhash: st
   // web3.js then rejects in the background). Re-broadcast while pending; stop at expiry.
   const deadline = Date.now() + confirmMs;
   for (let i = 1; Date.now() < deadline; i++) {
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, pollMs));
     const st = (await conn.getSignatureStatuses([sig]).catch(() => null))?.value[0];
     if (st?.err) {
       const t = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }).catch(() => null);
       throw new SendError(JSON.stringify(st.err), t?.meta?.logMessages ?? [], sig);
     }
     if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return sig;
-    if (i % 3 === 0) rebroadcast();
-    if (i % 6 === 0) {
+    if (i % every(2_100) === 0) rebroadcast();
+    if (i % every(4_200) === 0) {
       const h = await conn.getBlockHeight("confirmed").catch(() => 0);
       if (h > lastValidBlockHeight) throw new SendError("blockhash expired before confirmation", [], sig);
     }

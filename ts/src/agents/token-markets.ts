@@ -1,12 +1,13 @@
 // Practice on any Solana token (any DEX or launchpad): a practice-only market per token that has a running practice
 // strategy, priced from CoinGecko on-chain data (the token's pools) every 15 s. Rules = TOKEN_PARAMS (up to 3x,
-// 0.1% fee each way); the pool side is unlimited because only practice money moves. Never used for real money:
-// live requests for tokens are refused, and the engine's live path only sees Arqen markets.
+// 0.1% fee each way); the pool side is unlimited because only practice money moves. Real-money spot strategies on a
+// token read their price here too, but they trade through the spot wallet (spot.ts), never these practice rules.
 import { PublicKey } from "@solana/web3.js";
 import { usdToScaled } from "../math";
 import { getJson, MARKET_DATA_API } from "./candles";
 import type { MarketState } from "./engine";
 import { isArqenMarket, TOKEN_PARAMS } from "./spec";
+import { isVenueMarket } from "./venue-ids";
 import type { Store } from "./store";
 
 const REFRESH_MS = 15_000;
@@ -68,7 +69,7 @@ export class TokenMarkets {
     const out = new Set<string>();
     for (const s of this.store.d.strategies) {
       const m = String((s.spec as { market?: string }).market ?? "");
-      if (s.mode !== "paper" || isArqenMarket(m) || !m) continue;
+      if (isArqenMarket(m) || isVenueMarket(m) || !m) continue; // practice and real-money spot strategies on tokens (venue perps: venues.ts)
       if (s.status === "running" || (s.status === "paused" && s.position)) out.add(m);
     }
     return [...out];

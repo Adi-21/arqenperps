@@ -38,7 +38,7 @@ test("every Arqen token is a market; leverage cap follows its preset", () => {
   assert.equal(MARKET_PARAMS.BONK.maxLeverageBps, 30_000);
   assert.ok(spec({ market: "WIF", entry: { leverage: 3 } }));
   refuses({ market: "BONK", entry: { leverage: 4 } }, /^BONK allows at most 3x leverage\.$/);
-  refuses({ market: "DOGE" }, /^Market must be one of BTC, ETH, SOL, BONK, WIF, JUP, PENGU, FARTCOIN, or a Solana token address\.$/);
+  refuses({ market: "DOGE" }, /^Market must be one of BTC, ETH, SOL, BONK, WIF, JUP, PENGU, FARTCOIN, a Solana token address, or a Hyperliquid \/ Aster perp like HL:BTC or ASTER:ETH\.$/);
 });
 
 test("any Solana token by address: backtest/practice rules (up to 3x); Arqen token addresses become their market", () => {

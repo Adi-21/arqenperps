@@ -4,6 +4,7 @@
 import { z } from "zod";
 import { PRESETS, TOKENS } from "../arqen-markets";
 import type { MarketParams } from "../sdk";
+import { isVenueMarket, normalizeVenueMarket, VENUE_PARAMS, venueLabel } from "./venue-ids";
 
 /** Every token Arqen lists (src/arqen-markets.ts TOKENS). Majors trade up to 5x, the rest up to 3x. */
 export const MARKETS = ["BTC", "ETH", "SOL", "BONK", "WIF", "JUP", "PENGU", "FARTCOIN"] as const;
@@ -22,12 +23,12 @@ export const isArqenMarket = (m: string): m is Market => (MARKETS as readonly st
 export const MarketOrToken = z
   .string({ required_error: "Market is required.", invalid_type_error: "Market must be text." })
   .trim()
-  .transform((m) => (isArqenMarket(m.toUpperCase()) ? m.toUpperCase() : (TOKENS.find((t) => t.mint === m && isArqenMarket(t.symbol))?.symbol ?? m)))
-  .refine((m) => isArqenMarket(m) || MINT_RE.test(m), { message: `Market must be one of ${MARKETS.join(", ")}, or a Solana token address.` });
+  .transform((m) => (isArqenMarket(m.toUpperCase()) ? m.toUpperCase() : (normalizeVenueMarket(m) ?? TOKENS.find((t) => t.mint === m && isArqenMarket(t.symbol))?.symbol ?? m)))
+  .refine((m) => isArqenMarket(m) || isVenueMarket(m) || MINT_RE.test(m), { message: `Market must be one of ${MARKETS.join(", ")}, a Solana token address, or a Hyperliquid / Aster perp like HL:BTC or ASTER:ETH.` });
 
 /** Rules used for a token that is not an Arqen market (backtest and practice only): up to 3x, 0.1% fee each way. */
 export const TOKEN_PARAMS: MarketParams = { ...PRESETS.standard, maxProfitBps: 100_000 };
-export const paramsFor = (m: string): MarketParams => (isArqenMarket(m) ? MARKET_PARAMS[m] : TOKEN_PARAMS);
+export const paramsFor = (m: string): MarketParams => (isArqenMarket(m) ? MARKET_PARAMS[m] : isVenueMarket(m) ? VENUE_PARAMS : TOKEN_PARAMS);
 
 export const Timeframe = z.enum(["1m", "5m", "15m", "1h"], { errorMap: () => ({ message: "Timeframe must be 1m, 5m, 15m or 1h." }) });
 export type Timeframe = z.infer<typeof Timeframe>;
@@ -146,7 +147,7 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 export function specProblems(s: z.infer<typeof PerpStrategySpecObject>, params: MarketParams = paramsFor(s.market)): { path: (string | number)[]; message: string }[] {
   const out: { path: (string | number)[]; message: string }[] = [];
   const maxLev = params.maxLeverageBps / 10_000;
-  if (s.entry.leverage > maxLev) out.push({ path: ["entry", "leverage"], message: `${isArqenMarket(s.market) ? s.market : "This token"} allows at most ${maxLev}x leverage.` });
+  if (s.entry.leverage > maxLev) out.push({ path: ["entry", "leverage"], message: `${isArqenMarket(s.market) ? s.market : isVenueMarket(s.market) ? `Practice on the ${venueLabel(s.market)}` : "This token"} allows at most ${maxLev}x leverage.` });
   if (s.entry.collateral_usd > s.risk.capital_usd)
     out.push({ path: ["entry", "collateral_usd"], message: `Collateral per trade ($${s.entry.collateral_usd}) is more than your capital ($${s.risk.capital_usd}).` });
   const liq = liquidationDistancePct(s.entry.leverage, params);

@@ -21,10 +21,31 @@ agent trade real money, inside limits **the Solana program enforces**, not our s
 - **Strategy catalog for Solana:** Launch Momentum, Careful Launch, Established Movers, Quick Scalper, Trend
   Follower, Dip Buyer, SOL Breakout and BTC Trend (perps). Start one from the page in a few clicks (pick a strategy,
   pick a token, tune, backtest, practice, go live) or ask your AI.
-- **Real money** runs on Arqen perps markets (SOL, BTC, ETH) inside the on-chain limits below. Real-money trading
-  of launchpad and DEX tokens comes next, with the same on-chain limits on swaps.
+- **Real money** runs on Arqen perps markets (SOL, BTC, ETH) inside the on-chain limits below.
+- **Real-money token trading (beta):** each owner gets one agent wallet for Solana tokens. The agent only swaps
+  between SOL and the token (best route across Solana DEXes and launchpads), buys only, no leverage, with small
+  per-trade and per-day caps, and withdrawals go only to the owner's own wallet. The owner approves each strategy
+  in the app and can stop it or withdraw at any time.
 
 Market data: GeckoTerminal.
+
+## Perps practice on Hyperliquid and Aster
+
+- Any perp listed on **Hyperliquid** or **Aster** works as a market: write it as `HL:BTC` or `ASTER:ETH`. The app
+  features the majors (BTC, ETH, SOL, HYPE, XRP, BNB, DOGE, SUI, AVAX, LINK) on both venues.
+- Practice with test USDC on the venue's live prices (refreshed every 2 s), up to 5x, 0.05% fee each way,
+  liquidation at 2% maintenance margin. Funding is not simulated yet.
+- Backtests and the market read use the venue's own candles.
+- Practice only: real money is refused on these markets.
+
+## Analytics
+
+An Analytics tab measures every closed trade, with practice and real money kept apart:
+- Key numbers: P&L, win rate, profit factor, drawdown.
+- Payoff (wins vs losses) and the spread of results.
+- An exit simulator that replays the agent's own results 500 times over its next 50 trades.
+- P&L by market and by hour, a strategy ladder, the trade tape and the agent log.
+- A share card: download an image and post the numbers to X.
 ---
 
 ## Why it's safe to let an AI trade for you
@@ -149,6 +170,7 @@ Program tests: `cargo test -p arqen-maker`.
 programs/arqen-maker   Solana program (Anchor): markets, LP pools, trading, agent permissions
 ts/src/sdk.ts          TypeScript SDK (instructions, accounts, PDAs)
 ts/src/agents          agents service: sign-in, MCP tools, strategy rules, backtest, engine, gas sponsor, web page
+ts/src/agents/venues.ts  Hyperliquid and Aster perps for practice: market lists, live prices, candles
 ts/src/keeper          price keeper (multi-venue Solana prices → on-chain feeds)
 ts/examples            example strategies
 ```

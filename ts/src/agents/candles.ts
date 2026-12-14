@@ -9,6 +9,8 @@ import { TOKENS } from "../arqen-markets";
 import { isArqenMarket, TIMEFRAME_MS, type Market, type Timeframe } from "./spec";
 import { knownToken } from "./token-registry";
 import type { Bar } from "./signals";
+import { isVenueMarket, venueLabel } from "./venue-ids";
+import { venueFeed } from "./venues";
 
 export interface PoolChoice {
   /** Pool address on Solana. */
@@ -262,6 +264,7 @@ async function rawCandles(market: string, tf: Timeframe, fromMs: number, opts: F
 export async function fetchCandles(market: string, tf: Timeframe, fromMs: number, opts: FetchOptions = {}): Promise<Bar[]> {
   const tfMs = TIMEFRAME_MS[tf];
   const from = Math.floor(fromMs / tfMs) * tfMs;
+  if (isVenueMarket(market)) return venueFeed.candles(market, tf, from, opts.now); // Hyperliquid / Aster perp candles
   const bars = await rawCandles(market, tf, from, opts);
   if (poolOf(market).quote === "USDC") return bars;
   return convertToUsd(bars, await rawCandles("SOL", tf, from, opts));
@@ -277,6 +280,12 @@ export async function history(market: string, tf: Timeframe, count: number, opts
 
 /** Current USD price of a market's token. */
 export async function lastPrice(market: string, opts: Pick<FetchOptions, "delayMs"> = {}): Promise<number> {
+  if (isVenueMarket(market)) {
+    const c = await venueFeed.find(market);
+    const p = (await venueFeed.prices(c.venue)).get(c.coin);
+    if (!p) throw new Error(`No current price for the ${venueLabel(market)}.`);
+    return p;
+  }
   const mint = mintOf(market);
   const body = (await getJson(`${API}/simple/networks/solana/token_price/${mint}`, opts.delayMs ?? 2_100)) as {
     data?: { attributes?: { token_prices?: Record<string, string> } };

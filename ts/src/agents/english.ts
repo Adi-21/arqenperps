@@ -1,5 +1,6 @@
 // The owner approves THIS text, never an AI's paraphrase: a fixed rendering of the spec with every number in it.
 import { isArqenMarket, liquidationDistancePct, paramsFor, type PerpStrategySpec } from "./spec";
+import { isVenueMarket, venueLabel } from "./venue-ids";
 import { knownToken, shortMint } from "./token-registry";
 import type { MarketParams } from "../sdk";
 
@@ -54,6 +55,7 @@ function entryLines(s: PerpStrategySpec): string[] {
 /** "BONK" for an Arqen market; "WOOF (token 7xKX…AsU)" for any other Solana token. */
 export function marketLabel(m: string): string {
   if (isArqenMarket(m)) return m;
+  if (isVenueMarket(m)) return venueLabel(m);
   const t = knownToken(m);
   return t ? `${t.symbol} (token ${shortMint(m)})` : `token ${shortMint(m)}`;
 }
@@ -66,6 +68,8 @@ export function describeSpec(s: PerpStrategySpec, params: MarketParams = paramsF
   const lines: string[] = [
     isArqenMarket(s.market)
       ? `Strategy "${s.name}": trades the ${s.market} perpetual market on Arqen (Solana), settled in USDC.`
+      : isVenueMarket(s.market)
+      ? `Strategy "${s.name}": trades the ${venueLabel(s.market)} with practice USDC, on that venue's live prices (0.05% fee each way, funding not simulated). Practice and backtest only.`
       : `Strategy "${s.name}": trades ${marketLabel(s.market)} on Solana${knownToken(s.market)?.pricePool ? ` using prices from its ${knownToken(s.market)!.pricePool!.dex} pool` : ""}, in USDC. Backtest and practice only for now (real money runs on Arqen markets).`,
     `Checks the chart when each ${TF[s.timeframe]} candle closes (${s.timeframe}).`,
     ...entryLines(s),

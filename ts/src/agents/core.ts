@@ -14,6 +14,7 @@ import { CATALOG } from "./catalog";
 import { canEnter, entrySignal, exitCheck, historyNeeded } from "./signals";
 import { marketRead, outlookBars, TRACK_BARS, type Tf } from "./read";
 import { isArqenMarket, liquidationDistancePct, paramsFor, parseSpec, TIMEFRAME_MS, type PerpStrategySpec, type Timeframe } from "./spec";
+import { isVenueMarket, venueLabel, VENUE_NAMES, parseVenueMarket } from "./venue-ids";
 import { UserError } from "./store";
 import type { AgentCore } from "./tools";
 
@@ -69,6 +70,7 @@ export function warningsFor(s: PerpStrategySpec, params: MarketParams): string[]
 }
 
 function poolNote(market: string): string {
+  if (isVenueMarket(market)) return `Real candles of the ${venueLabel(market)} from ${VENUE_NAMES[parseVenueMarket(market)!.venue]}, replayed with practice rules: 0.05% fee each way, liquidation at 2% maintenance margin, funding not counted.`;
   const p = poolOf(market);
   return `Real on-chain trades from the ${p.dex} pool ${p.pool} (${p.quote}-priced${p.quote === "SOL" ? ", turned into USD" : ""}), replayed with ${isArqenMarket(market) ? "this market's" : "Arqen's token"} fees, borrow, profit cap and liquidation rules.`;
 }

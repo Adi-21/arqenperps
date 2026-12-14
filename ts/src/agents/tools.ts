@@ -6,6 +6,9 @@ import { z, type ZodRawShape } from "zod";
 import { createHash } from "node:crypto";
 import { newId, UserError, type LiveRequest, type Scope, type Store, type StrategyRow } from "./store";
 import { isArqenMarket, type PerpStrategySpec } from "./spec";
+import { isVenueMarket, venueLabel } from "./venue-ids";
+import { venueFeed } from "./venues";
+import type { SpotExec } from "./spot";
 import { applyTweaks, describeTweak, effectOf, isRiskier, paramsOf, TweakInput, type Tweak } from "./tweaks";
 import { scanner, searchToken } from "./tokens";
 
@@ -44,7 +47,14 @@ export interface ToolCtx {
   };
   /** The owner's agent address, or null before the first live approval. */
   agentOf(wallet: string): string | null;
+  /** Real-money spot trading on Solana tokens (absent = not offered). */
+  spot?: SpotExec;
+  /** Beta testers only: who may use spot (absent = every owner). */
+  spotAllowed?: (wallet: string) => boolean;
 }
+
+/** Spot trading for this owner, or null when it isn't offered to them (yet). */
+export const spotFor = (ctx: ToolCtx, wallet: string): SpotExec | null => (ctx.spot && (!ctx.spotAllowed || ctx.spotAllowed(wallet)) ? ctx.spot : null);
 
 /** `owner` = the signed-in owner in the Arqen app (an AI tool never is). */
 export interface Caller { wallet: string; source: string; scopes: readonly Scope[]; owner?: boolean }
@@ -164,6 +174,33 @@ export function approveTweak(ctx: ToolCtx, who: Caller, s: StrategyRow, id: stri
   return t;
 }
 
+/** Real money on a Solana token: spot from the owner's agent wallet, inside the beta limits the signer enforces. */
+async function requestSpot(ctx: ToolCtx, who: Caller, s: StrategyRow, a: { per_trade_usd: number; per_day_usd: number; budget_usd: number; days: number }): Promise<ToolOut> {
+  const sx = spotFor(ctx, who.wallet);
+  if (!sx) throw new UserError("Real-money trading for this token isn't open yet. Practice and backtest work.");
+  const spec = s.spec as { entry?: { leverage?: number; collateral_usd?: number }; direction?: string };
+  if ((spec.entry?.leverage ?? 1) !== 1) throw new UserError("Real money on a token is spot trading: no leverage. Set entry.leverage to 1, then ask again.");
+  if ((spec.direction ?? "long") !== "long") throw new UserError("Spot trading can only buy. Set direction to \"long\", then ask again.");
+  const lim = (await sx.view(who.wallet)).limits ?? { perTradeUsd: 25, perDayUsd: 100, maxWalletUsd: 250, swapsPerDay: 150 };
+  const perTrade = Math.min(a.per_trade_usd, lim.perTradeUsd);
+  const perDay = Math.min(a.per_day_usd, lim.perDayUsd);
+  const budget = Math.min(a.budget_usd, lim.maxWalletUsd);
+  if (perTrade > perDay || perDay > budget) throw new UserError("Limits must be per trade ≤ per day ≤ budget.");
+  const size = spec.entry?.collateral_usd ?? 0;
+  if (size > perTrade) throw new UserError(`Each buy is $${size}, above the $${perTrade} per-trade limit. Lower entry.collateral_usd to $${perTrade} or less, then ask again.`);
+  const req: LiveRequest = {
+    id: newId("req"), kind: "spot", version: s.version, specHash: s.specHash, requestedAt: Date.now(), requestedBy: who.source, status: "pending",
+    caps: { perTradeUsd: perTrade, perDayUsd: perDay, maxLeverage: 1, budgetUsd: budget, days: a.days },
+  };
+  s.liveRequest = req;
+  ctx.store.log(who.wallet, who.source, `requested real-money spot trading for ${s.name} (≤$${perTrade}/trade, ≤$${perDay}/day)`);
+  const capped = perTrade < a.per_trade_usd || perDay < a.per_day_usd || budget < a.budget_usd ? " (lowered to the beta limits)" : "";
+  return {
+    summary: `Request filed${capped}. The owner approves it in the Arqen app, where they add SOL to their agent wallet: buys only, $${perTrade} per trade, $${perDay} per day, at most $${lim.maxWalletUsd} in the wallet. Every trade is checked against an independent price before it is signed.`,
+    data: { request: req },
+  };
+}
+
 const TweakArg = { ...{ strategy_id: z.string().describe("Strategy id from list_strategies") }, tweak: TweakInput.describe("The change, e.g. {kind:'breakeven', after_pct:1} or {kind:'read_agrees'}") };
 
 export const TOOLS: Tool[] = [
@@ -178,22 +215,27 @@ export const TOOLS: Tool[] = [
         practicePnlUsd: +pnl("paper").toFixed(2), livePnlUsd: +pnl("live").toFixed(2),
         openPositions: ss.filter((s) => s.position).map((s) => ({ strategy: s.name, strategyId: s.id, mode: s.mode, market: (s.spec as { market?: string }).market, ...(ctx.engine.view ? ctx.engine.view(s) : s.position) })),
         wallet: await ctx.core.wallet(who.wallet, ctx.agentOf(who.wallet)).catch(() => null),
+        spotWallet: spotFor(ctx, who.wallet) ? await spotFor(ctx, who.wallet)!.view(who.wallet).catch(() => null) : undefined,
       };
       return { summary: `${ss.length} strategies (${ss.filter((s) => s.status === "running").length} running). Practice P&L $${data.practicePnlUsd}, live P&L $${data.livePnlUsd}.`, data };
     },
   }),
   tool({
     name: "list_markets", title: "Markets", scope: "read", readOnly: true, input: {},
-    description: "The perps markets on Arqen (Solana): live price, the most leverage allowed, fees and pool size.",
+    description: "The perps markets on Arqen (Solana): live price, the most leverage allowed, fees and pool size. Plus the major perps on Hyperliquid and Aster (practice USDC only): any other perp those venues list works too, written as HL:<COIN> or ASTER:<COIN>.",
     async run(ctx) {
       const markets = await ctx.core.markets();
-      return { summary: `${markets.length} markets.`, data: { markets } };
+      const practicePerps = await venueFeed.majors().catch(() => []);
+      return {
+        summary: `${markets.length} Arqen markets; ${practicePerps.length} featured Hyperliquid / Aster perps for practice (any listed perp works: HL:<COIN>, ASTER:<COIN>).`,
+        data: { markets, practicePerps, practicePerpsRules: "Practice USDC only: up to 5x (less if the venue allows less), 0.05% fee each way, liquidation at 2% maintenance margin, funding not simulated. Prices and candles from the venue." },
+      };
     },
   }),
   tool({
     name: "analyze_market", title: "Market read", scope: "read", readOnly: true,
     input: {
-      market: z.string().min(1).max(64).describe("An Arqen market (BTC, ETH, SOL, BONK, WIF, JUP, ...) or a Solana token address"),
+      market: z.string().min(1).max(64).describe("An Arqen market (BTC, ETH, SOL, BONK, WIF, JUP, ...), a Solana token address, or a Hyperliquid / Aster perp (HL:BTC, ASTER:ETH)"),
       timeframe: z.enum(["1m", "5m", "15m", "1h"]).default("15m").describe("Candle size"),
       horizon: z.number().int().min(1).max(48).default(4).describe("How many candles ahead the outlook looks"),
     },
@@ -261,10 +303,14 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "get_wallet", title: "Agent wallet", scope: "read", readOnly: true, input: {},
-    description: "Your wallet, the agent key that trades for you, and the limits you signed on chain (per trade, per day, leverage, expiry).",
+    description: "Your wallet, the agent key that trades for you, and the limits you signed on chain (per trade, per day, leverage, expiry). Also your agent wallet for real-money token trading: its address (deposit SOL there), SOL and token balances, and today's use of the limits.",
     async run(ctx, who) {
-      const data = await ctx.core.wallet(who.wallet, ctx.agentOf(who.wallet));
-      return { summary: data.grant ? "Your agent has an on-chain permission with limits." : "Your agent has no on-chain permission yet: it can only practice.", data };
+      const data: Record<string, unknown> = await ctx.core.wallet(who.wallet, ctx.agentOf(who.wallet));
+      const sx = spotFor(ctx, who.wallet);
+      const spot = sx ? await sx.view(who.wallet).catch(() => null) : null;
+      if (spot) data.spotWallet = spot;
+      const spotLine = spot?.wallet ? ` Agent wallet for tokens: ${spot.wallet} (${spot.sol.toFixed(4)} SOL).` : "";
+      return { summary: (data.grant ? "Your agent has an on-chain permission with limits." : "Your agent has no on-chain permission yet: it can only practice.") + spotLine, data };
     },
   }),
   tool({
@@ -323,7 +369,7 @@ export const TOOLS: Tool[] = [
   }),
   tool({
     name: "start_paper_trading", title: "Start practice", scope: "paper", input: IdArg,
-    description: "Runs the strategy with practice money on live prices (Arqen markets, or any Solana token from its own DEX or launchpad pools), real fees and real rules. No real money.",
+    description: "Runs the strategy with practice money on live prices (Arqen markets, any Solana token from its own DEX or launchpad pools, or a Hyperliquid / Aster perp), real fees and real rules. No real money.",
     async run(ctx, who, a) {
       const s = ctx.store.strategy(who.wallet, a.strategy_id);
       if (s.mode === "live") throw new UserError("This strategy trades real money; resume it from the Arqen app.");
@@ -351,10 +397,12 @@ export const TOOLS: Tool[] = [
       budget_usd: z.number().positive().describe("Total USDC the agent may ever move from the wallet (the token allowance)"),
       days: z.number().int().min(1).max(30).default(7).describe("The permission expires after this many days"),
     },
-    description: "Files a request to trade real money with these limits. It does NOT start live trading: the owner reviews the exact rules and signs the limits on chain in the Arqen app. Never say live trading started unless get_strategy shows mode live.",
+    description: "Files a request to trade real money with these limits. It does NOT start live trading: the owner reviews the exact rules and approves them in the Arqen app. Arqen markets: the owner signs the limits on chain. Any other Solana token: spot trading from the owner's agent wallet (buys only, no leverage, paid in SOL; beta limits $25 per trade, $100 per day, $250 in the wallet). Never say live trading started unless get_strategy shows mode live.",
     async run(ctx, who, a) {
       const s = ctx.store.strategy(who.wallet, a.strategy_id);
-      if (!isArqenMarket(String((s.spec as { market?: string }).market))) throw new UserError("Real-money trading for this token isn't open yet. Practice and backtest work.");
+      const market = String((s.spec as { market?: string }).market);
+      if (isVenueMarket(market)) throw new UserError(`The ${venueLabel(market)} runs with practice USDC only for now. Real money runs on Arqen markets and Solana tokens.`);
+      if (!isArqenMarket(market)) return requestSpot(ctx, who, s, a);
       const lev = Number((s.spec as { entry?: { leverage?: number } }).entry?.leverage ?? 1);
       if (a.per_trade_usd > a.per_day_usd || a.per_day_usd > a.budget_usd) throw new UserError("Limits must be per trade ≤ per day ≤ budget.");
       const req: LiveRequest = {

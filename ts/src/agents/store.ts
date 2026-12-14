@@ -45,6 +45,8 @@ export type StrategyStatus = "stopped" | "running" | "paused" | "ended";
 
 export interface LiveRequest {
   id: string;
+  /** perps (default) = on-chain grant on an Arqen market; spot = a token traded from the owner's agent wallet. */
+  kind?: "perps" | "spot";
   version: number;
   specHash: string;
   requestedAt: number;

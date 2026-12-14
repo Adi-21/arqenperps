@@ -9,8 +9,10 @@ import type { AgentKeys } from "./keys";
 import { LiveAgent } from "./live";
 import { Markets } from "./markets";
 import { TokenMarkets } from "./token-markets";
+import { VenueMarkets } from "./venues";
 import { startServer } from "./server";
 import type { TxSigner } from "./signer";
+import type { SpotExec } from "./spot";
 import { Store } from "./store";
 import { serveWeb } from "./web";
 
@@ -37,6 +39,10 @@ export interface BootOptions {
   symbols?: string[];
   /** Devnet only: test USDC mint whose mint authority is the sponsor (enables the page's Get test USDC). */
   faucetMint?: PublicKey;
+  /** Real-money spot trading on Solana tokens through the spot signer (absent = not offered). */
+  spot?: SpotExec;
+  /** Beta: only these owners may use spot (empty/absent = every owner). */
+  spotOwners?: string[];
   /** Runs the price keeper in this process (posts prices, tightens limits, liquidates) with its own key. */
   keeper?: { signer: TxSigner; tickMs?: number; heartbeatSecs?: number; minMoveBps?: number };
 }
@@ -51,16 +57,20 @@ export function boot(o: BootOptions) {
   if (o.keeper) process.env.GECKO_EVERY_MS ??= "120000";
   const keeper = o.keeper ? new Keeper(o.conn, o.keeper.signer, undefined, { heartbeatSecs: o.keeper.heartbeatSecs ?? 8, minMoveBps: o.keeper.minMoveBps ?? 10 }) : null;
   const tokenMarkets = new TokenMarkets(o.store);
+  const venueMarkets = new VenueMarkets(o.store);
   const engine = new Engine({
     store: o.store,
     brain: makeBrain(),
-    markets: async () => tokenMarkets.add(await markets.snapshot()), // + practice markets for any Solana token
+    markets: async () => venueMarkets.add(await tokenMarkets.add(await markets.snapshot())), // + practice markets for any Solana token and Hyperliquid / Aster perps
     live,
+    spot: o.spot,
     agentSigner: (w) => o.keys.signer(w),
     toPubkey: (s) => new PublicKey(s),
   });
   const core = makeCore({ markets, live, engine });
-  const server = startServer({ store: o.store, core, engine, agentOf: (w) => o.keys.address(w) }, auth, o.store, {
+  const spotOwners = new Set(o.spotOwners ?? []);
+  const spotAllowed = spotOwners.size ? (w: string) => spotOwners.has(w) : undefined;
+  const server = startServer({ store: o.store, core, engine, agentOf: (w) => o.keys.address(w), spot: o.spot, spotAllowed }, auth, o.store, {
     port: o.port,
     publicUrl: o.publicUrl,
     appUrl: o.appUrl,

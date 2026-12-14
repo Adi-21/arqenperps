@@ -14,7 +14,9 @@ import type { Store, StrategyRow, TradeRow } from "./store";
 import { newId, UserError, type Check } from "./store";
 import { marketRead, type MarketRead } from "./read";
 import { stopLevel } from "./signals";
-import { parseSpec, type PerpStrategySpec } from "./spec";
+import { isArqenMarket, parseSpec, type PerpStrategySpec } from "./spec";
+import { isVenueMarket } from "./venue-ids";
+import type { SpotExec } from "./spot";
 import { applyTweaks } from "./tweaks";
 
 export interface Bar { t: number; o: number; h: number; l: number; c: number }
@@ -55,6 +57,8 @@ export interface EngineDeps {
   /** All Arqen markets by symbol with fresh feed data (one batched read per tick). */
   markets(): Promise<Map<string, MarketState>>;
   live: LiveExec;
+  /** Real-money spot trading on any Solana token through the owner's spot wallet (absent = spot live is off). */
+  spot?: SpotExec;
   /** The owner's agent signer (its key never leaves the key store). */
   agentSigner(wallet: string): Promise<TxSigner>;
   toPubkey(s: string): PublicKey;
@@ -102,6 +106,8 @@ interface Pos {
   borrowBpsPerHour: number;
   openedAtSec: string;
   tx?: string;
+  /** Real-money spot: tokens held (raw) and their decimals; the engine's perps maths is not used for it. */
+  spot?: { tokensRaw: string; decimals: number; checkedAt?: number; retryAt?: number };
 }
 
 const TF_MS: Record<Spec["timeframe"], number> = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000 };
@@ -117,6 +123,14 @@ const USDC = 1_000_000;
 const usd = (x: bigint) => Number(x) / USDC;
 const toUnits = (x: number) => BigInt(Math.round(x * USDC));
 const dayKey = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+/** A real-money strategy on a token (not an Arqen perps market) trades spot through the owner's spot wallet. */
+export const isSpotLive = (s: { mode: string; spec: unknown }, market = String((s.spec as { market?: string }).market ?? "")) => s.mode === "live" && !!market && !isArqenMarket(market) && !isVenueMarket(market);
+/** Spot open profit/loss: the price move on what was paid (selling costs are only known when it sells). */
+const spotPnlUsd = (pos: { entryPrice: number; collateralUsd: number }, price: number) => (pos.entryPrice > 0 ? (price / pos.entryPrice - 1) * pos.collateralUsd : 0);
+const SPOT_RECONCILE_MS = 30_000;
+const SPOT_RETRY_MS = 10_000;
+/** Plain reasons are shown to the owner as they are; anything else becomes "a trade failed". */
+const plainReason = (e: unknown) => (e instanceof UserError || (e instanceof Error && /limit|paused|expired|can't trade|permission/i.test(e.message)) ? (e as Error).message : null);
 
 class Candles {
   closed: Bar[] = [];
@@ -229,7 +243,9 @@ export class Engine {
     const m = this.last.get(spec.market);
     let openPnlUsd: number | null = null;
     let closeFeeUsd = 0;
-    if (pos && m) {
+    if (pos?.spot && m) {
+      openPnlUsd = spotPnlUsd(pos, scaledToUsd(m.feed.price));
+    } else if (pos && m) {
       const nowSec = BigInt(Math.floor(nowMs / 1000));
       const pnl = closePnl(positionPnl(this.progPos(pos), m.feed.price, nowSec), positionPnl(this.progPos(pos), m.feed.ema, nowSec));
       const equity = BigInt(pos.collateral) + pnl;
@@ -327,6 +343,17 @@ export class Engine {
       } catch {
         /* keep the plain stop */
       }
+    }
+    if (pos.spot) {
+      const px = m ? scaledToUsd(m.feed.price) : null;
+      return {
+        side: pos.side, kind: "spot", leverage: 1, entryPrice: pos.entryPrice, markPrice: px, notionalUsd: pos.notionalUsd, collateralUsd: pos.collateralUsd,
+        tokensRaw: pos.spot.tokensRaw, decimals: pos.spot.decimals,
+        pnlUsd: px === null ? null : +spotPnlUsd(pos, px).toFixed(4),
+        stopPrice: stop === null ? null : +stop.toPrecision(8), stopKind,
+        takeProfitPrice: tp ? +(pos.entryPrice * (1 + tp / 100)).toPrecision(8) : null,
+        liquidationPrice: null, openedAt: pos.openedAt, tx: pos.tx ?? null,
+      };
     }
     return {
       side: pos.side,
@@ -543,7 +570,7 @@ export class Engine {
       const skipped = await this.openPos(s, m, sig.side, source === "market" ? `${sig.reason} (re-checked on the market's own candle)` : sig.reason, nowMs);
       this.check(s, skipped ? { candleAt, outcome: "skipped", side: sig.side, reason: `${sig.side} signal skipped: ${skipped}`, source } : { candleAt, outcome: "opened", side: sig.side, reason: sig.reason, source }, nowMs);
     } catch (e) {
-      this.check(s, { candleAt, outcome: "failed", side: sig.side, reason: `${sig.side} signal, but the trade failed: ${e instanceof Error && /limit|paused|expired|can't trade|permission/i.test(e.message) ? e.message : "the transaction did not go through"}`, source }, nowMs);
+      this.check(s, { candleAt, outcome: "failed", side: sig.side, reason: `${sig.side} signal, but the trade failed: ${plainReason(e) ?? "the transaction did not go through"}`, source }, nowMs);
       throw e;
     }
   }
@@ -606,6 +633,7 @@ export class Engine {
   /** Opens a trade; returns why it was skipped, or null when it opened. Throws if a live trade failed. */
   private async openPos(s: StrategyRow, m: MarketState, side: Side, reason: string, nowMs: number): Promise<string | null> {
     const spec = this.specOf(s);
+    if (isSpotLive(s, spec.market)) return this.openSpot(s, spec, side, reason, nowMs);
     const sideN = side === "long" ? LONG : SHORT;
     const collateral = toUnits(spec.entry.collateral_usd);
     const levBps = Math.round(spec.entry.leverage * 10_000);
@@ -643,10 +671,49 @@ export class Engine {
     return null;
   }
 
+  /** Real-money spot buy through the owner's spot wallet. Long only; the size is the strategy's collateral (1x). */
+  private async openSpot(s: StrategyRow, spec: Spec, side: Side, reason: string, nowMs: number): Promise<string | null> {
+    if (side !== "long") {
+      this.note(s, "skipped a short entry: real-money spot trades can only buy (long)");
+      return "spot can only buy (long)";
+    }
+    if (!this.d.spot) throw new UserError("Real-money spot trading is not available right now.");
+    const f = await this.d.spot.buy(s.wallet, spec.market, spec.entry.collateral_usd, Math.min(Math.max(spec.entry.max_slippage_bps ?? 300, 100), 500));
+    if (f.tokensRaw <= 0n) throw new Error("the buy confirmed but no tokens arrived");
+    const pos: Pos = {
+      side, entryPrice: f.priceUsd, openedAt: nowMs, peakPrice: f.priceUsd, troughPrice: f.priceUsd,
+      collateralUsd: f.usd, notionalUsd: f.usd, openFeeUsd: 0,
+      size: "0", notional: toUnits(f.usd).toString(), collateral: toUnits(f.usd).toString(), maxProfit: "0",
+      borrowBpsPerHour: 0, openedAtSec: String(Math.floor(nowMs / 1000)), tx: f.tx,
+      spot: { tokensRaw: f.tokensRaw.toString(), decimals: f.decimals, checkedAt: nowMs },
+    };
+    s.position = pos as unknown as Record<string, unknown>;
+    s.failures = 0;
+    const tweaks = (s.tweaks ?? []).filter((t) => t.status === "active").map((t) => t.label);
+    this.trade(s, { action: "open", side, price: f.priceUsd, collateralUsd: f.usd, notionalUsd: f.usd, feeUsd: 0, pnlUsd: 0, reason, at: nowMs, tx: f.tx, ...(tweaks.length ? { tweaks } : {}) });
+    return null;
+  }
+
   /** Returns a short result text, or null if a live close failed. */
   private async closePos(s: StrategyRow, m: MarketState, reason: string, nowMs = Date.now()): Promise<string | null> {
     const pos = s.position as Pos | null | undefined;
     if (!pos) return "no open position";
+    if (pos.spot) {
+      if (nowMs < (pos.spot.retryAt ?? 0)) return null; // a failed sell waits a little before the next try
+      if (!this.d.spot) {
+        this.fail(s, new Error("spot trading is not available right now"));
+        return null;
+      }
+      try {
+        const f = await this.d.spot.sell(s.wallet, this.specOf(s).market, Math.min(Math.max(this.specOf(s).entry.max_slippage_bps ?? 300, 300), 1_500));
+        // chain truth: the SOL that arrived (network costs included) against what the buy cost
+        return this.settle(s, pos, f.usd - pos.collateralUsd, 0, f.priceUsd || scaledToUsd(m.feed.price), reason, nowMs, f.tx);
+      } catch (e) {
+        pos.spot.retryAt = nowMs + SPOT_RETRY_MS;
+        this.fail(s, e);
+        return null;
+      }
+    }
     const nowSec = BigInt(Math.floor(nowMs / 1000));
     const fee = bpsOf(BigInt(pos.notional), BigInt(m.market.tradingFeeBps));
     const pnl = closePnl(positionPnl(this.progPos(pos), m.feed.price, nowSec), positionPnl(this.progPos(pos), m.feed.ema, nowSec));
@@ -684,6 +751,20 @@ export class Engine {
   private async reconcile(s: StrategyRow, m: MarketState, nowMs: number) {
     const pos = s.position as Pos | null | undefined;
     if (!pos) return;
+    if (pos.spot) {
+      // the tokens must still be in the spot wallet (checked every 30 s, not every tick: each check is a chain read)
+      if (!this.d.spot || nowMs - (pos.spot.checkedAt ?? pos.openedAt) < SPOT_RECONCILE_MS) return;
+      pos.spot.checkedAt = nowMs;
+      const held = await this.d.spot.holding(s.wallet, this.specOf(s).market).catch(() => null);
+      if (held === 0n && nowMs - pos.openedAt > 60_000) {
+        this.settle(s, pos, 0, 0, scaledToUsd(m.feed.price), "the tokens left the agent wallet (sold or withdrawn outside the agent); see your wallet for the result", nowMs);
+        // the owner took over: no new buys until they resume it
+        this.pause(s, "the tokens left the agent wallet outside the agent. Resume it to trade again.");
+      } else if (held !== null && held !== BigInt(pos.spot.tokensRaw)) {
+        pos.spot.tokensRaw = held.toString();
+      }
+      return;
+    }
     const onChain = await this.d.live.position(this.d.toPubkey(s.wallet), m);
     if (onChain && onChain.openedAt.toString() !== pos.openedAtSec) {
       // adopt the chain's exact numbers for the position we opened
@@ -739,7 +820,7 @@ export class Engine {
   private fail(s: StrategyRow, e: unknown) {
     s.failures = (s.failures ?? 0) + 1;
     this.log({ e: "strategy_error", strategy: s.id, failures: s.failures, err: String(e) });
-    const plain = e instanceof Error && /limit|paused|expired|can't trade|permission/i.test(e.message) ? e.message : "a trade failed";
+    const plain = plainReason(e) ?? "a trade failed";
     this.note(s, `${plain} (attempt ${s.failures} of ${MAX_FAILURES})`);
     if (s.failures >= MAX_FAILURES && s.status === "running") this.pause(s, `paused after ${MAX_FAILURES} failed attempts: ${plain}. Exits keep running.`);
     this.d.store.save();
